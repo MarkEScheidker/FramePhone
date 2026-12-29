@@ -66,7 +66,7 @@ def connected_ui():
         with tempfile.TemporaryDirectory() as directory:
             root = tk.Tk()
             root.report_callback_exception = lambda *error: errors.append(error)
-            radio = SimpleNamespace(status="Bluetooth authenticated", revoke=lambda *_: None, forget=lambda: panel.store.forget())
+            radio = SimpleNamespace(status="Bluetooth authenticated", forget=lambda: panel.store.forget())
             panel = PhonePanel(root, Path(directory), bluetooth=radio)
             try:
                 # Simulate only the verified Bluetooth TLS enrollment boundary. The
@@ -91,7 +91,7 @@ def connected_ui():
                 until(root, panel, lambda: panel.pairing_panel.winfo_ismapped())
                 assert panel.pairing_code.get() == request['code']
                 assert panel.pairing_accept.winfo_ismapped() and panel.pairing_reject.winfo_ismapped()
-                assert panel.pairing_accept.cget("text") == "Hashes match"
+                assert panel.pairing_accept.cget("text") == "Codes match"
                 panel.answer_pairing(True)
                 root.update()
                 assert panel.pairing_panel.winfo_ismapped(), 'the other device still needs to see the hash'
@@ -124,14 +124,13 @@ def automatic_recovery():
         attempts = []
 
         class Link:
-            def __init__(self, store, notify, confirm, bluetooth=None):
+            def __init__(self, store, notify):
                 self.notify, self.stopped = notify, threading.Event()
                 self.retryable = True
             def snapshot(self): return None
             def stop(self): self.stopped.set()
-            def run(self, host, pair):
-                attempts.append((host, pair))
-                assert not pair
+            def run(self, host):
+                attempts.append(host)
                 if len(attempts) == 1:
                     # Failure before the first successful TLS connection must
                     # retry too; an unlock provides a new authenticated route.
@@ -149,13 +148,13 @@ def automatic_recovery():
                 until(root, panel, lambda: panel.retry_timer is not None)
                 panel.notify("bluetooth_endpoint", "192.168.1.20")
                 until(root, panel, lambda: panel.status.get() == "Wi-Fi connected")
-                assert attempts == [("192.168.1.10", False), ("192.168.1.20", False)]
+                assert attempts == ["192.168.1.10", "192.168.1.20"]
                 old_link = panel.link
                 panel.notify("bluetooth_replaced", None)
                 panel.notify("bluetooth_endpoint", "192.168.1.30")
                 until(root, panel, lambda: len(attempts) == 3 and panel.status.get() == "Wi-Fi connected")
                 assert old_link.stopped.is_set(), "replacement left the old authenticated session alive"
-                assert attempts[-1] == ("192.168.1.30", False)
+                assert attempts[-1] == "192.168.1.30"
                 panel.link.retryable = False
                 panel.schedule_retry()
                 assert not panel.retry_enabled and panel.retry_timer is None

@@ -10,8 +10,12 @@ class PhonePanel:
         import tkinter as tk
         from tkinter import ttk
         self.parent, self.bluetooth = parent, bluetooth
-        self.events = queue.Queue(maxsize=64)
+        self.events = queue.SimpleQueue()
         self.link = self.worker = None
+        self.paused = False
+        self.connected = False
+        self.saved = False
+        self.failure = False
         self.pairing_request = None
         self.closed = self.forget_pending = False
         self.bluetooth_endpoint = None
@@ -54,12 +58,22 @@ class PhonePanel:
         ttk.Label(panel, textvariable=self.health, wraplength=660).pack(anchor="w")
         self.timer = parent.after(100, self.tick)
 
-    def notify(self, kind, value):
+    def notify(self, kind, value, source=None):
         if not self.closed:
-            try:
-                self.events.put_nowait((kind, value))
-            except queue.Full:
-                pass
+            self.events.put((kind, value, source))
+
+    def pause(self):
+        self.paused = True
+        self.disconnect()
+        self.status.set("Disconnected")
+
+    def resume(self):
+        self.paused = False
+        self.failure = False
+        if self.host.get():
+            self.bluetooth_endpoint = self.host.get()
+        else:
+            self.startup()
 
     def answer_pairing(self, accepted):
         if self.pairing_request:
@@ -67,7 +81,7 @@ class PhonePanel:
             self.pairing_request['event'].set()
             if accepted:
                 self.pairing_accept.state(['disabled'])
-                self.pairing_hint.set("Approved here. Confirm the matching hash on your phone.")
+                self.pairing_hint.set("Approved here. Confirm the matching code on your phone.")
                 return
             self.pairing_request = None
         self.pairing_panel.pack_forget()
@@ -76,19 +90,22 @@ class PhonePanel:
         self.cancel_retry()
         try:
             saved = self.store.load()
+            self.saved = bool(saved)
             self.status.set("Waiting for the paired phone over Bluetooth…" if saved else
                             "Pair this headset from FramePhone on your phone.")
         except (OSError, ValueError) as error:
             self.status.set(str(error))
 
     def connect(self):
-        if self.closed or self.forget_pending or (self.worker and self.worker.is_alive()):
+        if self.closed or self.paused or self.forget_pending or (self.worker and self.worker.is_alive()):
             return
         self.status.set("Wi-Fi connecting automatically…")
         # Enrollment is Bluetooth-only. The TLS client may reconnect solely
         # with the certificate pin/credential established by that pairing.
-        self.link = PhoneLink(self.store, self.notify, lambda *_: False)
-        self.worker = threading.Thread(target=self.link.run, args=(self.host.get(), False), daemon=True)
+        self.failure = False
+        link = PhoneLink(self.store, lambda kind, value: self.notify(kind, value, link))
+        self.link = link
+        self.worker = threading.Thread(target=self.link.run, args=(self.host.get(),), daemon=True)
         self.worker.start()
 
     def cancel_retry(self, disable=False):
@@ -119,7 +136,7 @@ class PhonePanel:
         self.connect()
 
     def disconnect(self):
-        """Internal shutdown; normal use stays connected automatically."""
+        self.connected = False
         self.cancel_retry(disable=True)
         self.answer_pairing(False)
         self.bluetooth_endpoint = None
@@ -127,6 +144,7 @@ class PhonePanel:
             self.link.stop()
 
     def forget(self):
+        self.paused = False
         self.forget_pending = True
         self.disconnect()
         if self.worker and self.worker.is_alive():
@@ -140,25 +158,34 @@ class PhonePanel:
                 self.bluetooth.forget()
             else:
                 self.store.forget()
-            self.status.set("Phone forgotten. Connect the phone and verify the new hash on both devices.")
+            (self.store.path.parent/'wireless'/'paired').unlink(missing_ok=True)
+            self.saved = False
+            self.failure = False
+            self.status.set("Phone forgotten. Connect the phone and verify the new code on both devices.")
         except (OSError, ValueError) as error:
             self.status.set(str(error))
         self.forget_pending = False
         self.host.set("")
 
     def tick(self):
-        while True:
+        for _ in range(64):
             try:
-                kind, value = self.events.get_nowait()
+                kind, value, source = self.events.get_nowait()
             except queue.Empty:
                 break
+            if source is not None and (source is not self.link or source.stopped.is_set()):
+                continue
             if kind == "bluetooth_pairing":
+                if self.paused or self.forget_pending:
+                    value['accepted'] = False
+                    value['event'].set()
+                    continue
                 self.answer_pairing(False)
                 self.pairing_request = value
                 self.pairing_panel.configure(text="Verify phone connection")
                 self.pairing_code.set(value['code'])
-                self.pairing_hint.set("Compare this hash with the phone. Approve only if both match.")
-                self.pairing_accept.configure(text="Hashes match")
+                self.pairing_hint.set("Compare this code with the phone. Approve only if both match.")
+                self.pairing_accept.configure(text="Codes match")
                 self.pairing_accept.state(['!disabled'])
                 self.pairing_accept.pack(side="left")
                 self.pairing_reject.pack(side="left", padx=6)
@@ -168,11 +195,18 @@ class PhonePanel:
                     self.answer_pairing(False)
             elif kind == "bluetooth_replaced":
                 self.disconnect()
+                self.host.set("")
             elif kind == "bluetooth_endpoint":
                 try:
                     if not self.closed and not self.forget_pending and self.store.load():
-                        self.bluetooth_endpoint = value
-                        self.retry_enabled = True
+                        self.saved = True
+                        if self.paused:
+                            self.host.set(value)
+                        elif value != self.host.get() or not (self.connected or self.retry_timer or self.failure):
+                            if self.worker and self.worker.is_alive() and value != self.host.get():
+                                self.disconnect()
+                            self.bluetooth_endpoint = value
+                            self.retry_enabled = True
                 except (OSError, ValueError) as error:
                     self.status.set(str(error))
             elif kind == "connected":
@@ -180,24 +214,23 @@ class PhonePanel:
                     self.cancel_retry()
                     self.retry_enabled = True
                     self.retry_delay = 1
+                    self.connected = True
                     self.status.set("Wi-Fi connected")
             elif kind == "error":
                 self.status.set("Wi-Fi connection failed: " + value)
             elif kind == "ended":
-                if self.forget_pending:
-                    self.forget_saved()
-                else:
-                    self.schedule_retry()
-            elif kind == "confirm":
-                value["accepted"] = False
-                value["event"].set()
-        if self.bluetooth_endpoint and not self.closed and not (self.worker and self.worker.is_alive()):
+                self.connected = False
+                self.failure = not self.link.retryable
+                self.schedule_retry()
+        if self.forget_pending and not (self.worker and self.worker.is_alive()):
+            self.forget_saved()
+        if self.bluetooth_endpoint and not self.closed and not self.paused and not (self.worker and self.worker.is_alive()):
             self.cancel_retry()
             self.host.set(self.bluetooth_endpoint)
             self.bluetooth_endpoint = None
             self.connect()
         self.bluetooth_status.set(self.bluetooth.status if self.bluetooth else "Bluetooth unavailable")
-        snapshot = self.link.snapshot() if self.link else None
+        snapshot = self.link.snapshot() if self.link and not self.link.stopped.is_set() else None
         if snapshot:
             self.geometry.set("Phone: %.1f × %.1f mm" % tuple(x*1000 for x in snapshot["dimensions"][:2]))
             for name, row in snapshot["rows"].items():

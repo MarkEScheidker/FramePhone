@@ -19,7 +19,7 @@ https://github.com/Frametop/frametop/blob/24a86dc02669caaef8386ea5bfeb08fcb28199
 The original MIT notice is retained in `third_party/frametop/LICENSE`.
 The privileged broker is now vendored and bundled, with local desktop-lifecycle
 adaptations. Its additional MIT attribution is retained in
-[LICENSE.FrameEyeCameraFeed](modules/camera/broker/LICENSE.FrameEyeCameraFeed).
+[LICENSE.FrameEyeCameraFeed](camera/broker/LICENSE.FrameEyeCameraFeed).
 
 Factory KB4 import/projection, head transforms and ray intersection now adapt
 `hands/track/calib.cpp` at that same commit. Stereo pairing adapts the fresh-set
@@ -59,3 +59,8 @@ versions. FFmpeg source and distribution information:
 https://ffmpeg.org/ and https://launchpad.net/ubuntu/+source/ffmpeg
 A host FFmpeg may instead provide the Frame-specific V4L2 hardware decoder; host
 software is not copied or modified.
+
+Wireless mirroring uses the unmodified [scrcpy server 3.3.4](https://github.com/Genymobile/scrcpy/tree/v3.3.4)
+by Genymobile and Romain Vimont, distributed under Apache 2.0.
+The package includes the license in /usr/share/common-licenses/Apache-2.0
+and Ubuntu's package copyright notices for Android Debug Bridge and python3-zeroconf.

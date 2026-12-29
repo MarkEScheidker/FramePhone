@@ -14,8 +14,7 @@ import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "desktop"))
-from phone_link import (MAX_MESSAGE, PairingStore, PhoneLink, Telemetry, discover,
-                        DISCOVERY, PORT, fingerprint, pairing_fingerprint, read_message, write_message)
+from phone_link import MAX_MESSAGE, PairingStore, PhoneLink, Telemetry, read_message, write_message
 
 
 def profile():
@@ -33,27 +32,6 @@ def batch(seq=1, timestamp=1_000_000_000):
 
 
 class ProtocolTests(unittest.TestCase):
-    def test_discovery_uses_packet_source_and_filters_other_services(self):
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
-            server.bind(("127.0.0.1", PORT))
-            server.settimeout(2)
-            errors = []
-            def reply():
-                try:
-                    request, source = server.recvfrom(256)
-                    self.assertEqual(request, DISCOVERY)
-                    for service in ("unrelated", "framephone"):
-                        server.sendto(json.dumps({"service": service, "version": 1, "port": PORT,
-                                                  "name": "Test phone", "host": "192.0.2.1", "pairing": True}).encode(), source)
-                except BaseException as error:
-                    errors.append(error)
-            worker = threading.Thread(target=reply)
-            worker.start()
-            found = discover(timeout=.4, targets=["127.0.0.1"])
-            worker.join(3)
-            self.assertEqual(errors, [])
-            self.assertEqual(found, [{"host": "127.0.0.1", "name": "Test phone", "pairing": True}])
-
     def test_bounded_framing_fragmentation_and_precise_timestamps(self):
         a, b = socket.socketpair()
         with a, b:
@@ -72,11 +50,6 @@ class ProtocolTests(unittest.TestCase):
             a.sendall(struct.pack("!I", MAX_MESSAGE + 1))
             with self.assertRaises(ValueError):
                 read_message(b)
-        self.assertEqual(fingerprint(hashlib.sha256(b"abc").hexdigest()), "BA78 16BF 8F01 CFEA")
-        self.assertEqual(pairing_fingerprint("a" * 64, "b" * 64, "c" * 64), "B20D D8BD D812 E185")
-        self.assertNotEqual(pairing_fingerprint("a" * 64, "d" * 64, "c" * 64), "B20D D8BD D812 E185")
-        with self.assertRaises(ValueError):
-            pairing_fingerprint("a" * 64, "b" * 64, "bad")
 
     def test_rates_gaps_stale_sensors_and_clock_mapping(self):
         state = Telemetry(profile())
@@ -131,7 +104,7 @@ class ProtocolTests(unittest.TestCase):
             self.assertIsNone(store.load())
 
     def test_phone_errors_are_actionable_without_echoing_peer_details(self):
-        for code, expected in (("pairing_closed", "expired"), ("authentication_failed", "rejected"),
+        for code, expected in (("authentication_failed", "rejected"),
                                ("unknown", "Check the phone")):
             a, b = socket.socketpair()
             with a, b:
@@ -157,23 +130,19 @@ class TLSTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def exercise(self, pair=True, wrong_pin=False, approve=True, reject_credential=False, record=False, marker=False, arcore=False, presence=False, video=None):
-        errors, received, notices = [], [], []
+    def exercise(self, wrong_pin=False, reject_credential=False, record=False, marker=False, arcore=False, presence=False, video=None):
+        errors, notices = [], []
         ready = threading.Event()
         control_received = threading.Event()
         with tempfile.TemporaryDirectory() as directory:
             store = PairingStore(Path(directory) / "pairing.json")
-            if not pair:
-                store.save({"pin": "0" * 64 if wrong_pin else self.pin, "credential": "a" * 64, "host": "127.0.0.1"})
-            def confirm(code, stopped):
-                self.assertEqual(code, pairing_fingerprint(self.pin, received[0]["nonce"], "c" * 64))
-                return approve
+            store.save({"pin": "0" * 64 if wrong_pin else self.pin, "credential": "a" * 64, "host": "127.0.0.1"})
             recording_path = Path(directory) / "telemetry.jsonl"
             def notify(kind, value):
                 notices.append((kind, value))
                 if record and kind == "status" and value.startswith("Connected"):
                     client.start_recording(recording_path)
-            client = PhoneLink(store, notify, confirm)
+            client = PhoneLink(store, notify)
             listener = socket.socket()
             listener.bind(("127.0.0.1", 0))
             listener.listen(1)
@@ -190,28 +159,17 @@ class TLSTests(unittest.TestCase):
                             self.assertEqual(conn.recv(1), b"")  # No credential, or even hello, leaked.
                             return
                         hello = read_message(conn)
-                        received.append(hello)
-                        if pair:
-                            self.assertEqual(hello["mode"], "pair")
-                            write_message(conn, {"type": "pairing", "nonce": "c" * 64})
-                            if not approve:
-                                self.assertEqual(conn.recv(1), b"")
-                                return
-                            self.assertEqual(read_message(conn), {"type": "confirm", "accepted": True})
-                            write_message(conn, {"type": "paired", "credential": "a" * 64})
-                        else:
-                            self.assertEqual(hello["credential"], "a" * 64)
-                            if reject_credential:
-                                return
+                        self.assertEqual(hello["mode"], "reconnect")
+                        self.assertEqual(hello["credential"], "a" * 64)
+                        if reject_credential:
+                            return
                         capabilities = profile()
                         if arcore:
                             capabilities["arcore_pose_v1"] = True
-                            capabilities["bluetooth_pose_v1"] = True  # Legacy hint must not select BLE tracking.
                         if presence:
                             capabilities["headset_presence_v1"] = True
                         if video:
-                            capabilities["screen_video_v1"] = {"version": 1, "port": 47644,
-                                                               "token": "9"*64 if video == "valid" else "bad"}
+                            capabilities["wireless_mirror_v1"] = True if video == "valid" else "invalid"
                         write_message(conn, capabilities)
                         if presence:
                             self.assertEqual(read_message(conn), {"type": "headset_presence",
@@ -247,10 +205,10 @@ class TLSTests(unittest.TestCase):
                 except BaseException as error:
                     errors.append(error)
             server_thread = threading.Thread(target=server, daemon=True)
-            client_thread = threading.Thread(target=client.run, args=("127.0.0.1", pair, port), daemon=True)
+            client_thread = threading.Thread(target=client.run, args=("127.0.0.1", port), daemon=True)
             server_thread.start()
             client_thread.start()
-            if not wrong_pin and approve and not reject_credential:
+            if not wrong_pin and not reject_credential:
                 self.assertTrue(ready.wait(5))
                 deadline = time.monotonic() + 3
                 snapshot = None
@@ -280,11 +238,10 @@ class TLSTests(unittest.TestCase):
                     self.assertEqual(client.snapshot()['pose_transport'], 'wifi')
                     self.assertEqual(len(client.snapshot()['arcore']['poses']), 20)
                 if video == "valid":
-                    self.assertEqual(client.video_endpoint[3]["token"], "9"*64)
-                    self.assertNotIn("9"*64, json.dumps(snapshot))
+                    self.assertIsNotNone(client.mirror)
+                    self.assertFalse(client.can_mirror())
                 elif video == "invalid":
-                    self.assertIsNone(client.video_endpoint)
-                    self.assertIn("capability rejected", snapshot["video_status"])
+                    self.assertIsNone(client.mirror)
                 client.stop()
             client_thread.join(6)
             server_thread.join(6)
@@ -292,51 +249,42 @@ class TLSTests(unittest.TestCase):
             self.assertFalse(server_thread.is_alive())
             self.assertEqual(errors, [])
             self.assertIsNone(client.snapshot())
-            if wrong_pin or reject_credential or not approve:
+            if wrong_pin or reject_credential:
                 self.assertTrue(any(kind == "error" for kind, _ in notices))
-            if pair and not approve:
-                self.assertIsNone(store.load())
             if record:
                 entries = [json.loads(line) for line in recording_path.read_text().splitlines()]
                 self.assertEqual([entry["message"]["type"] for entry in entries[:-1]],
                                  ["profile", "pong", "samples"] + (["marker_state"] if marker else []) + (["arcore_pose"]*20 if arcore else []))
                 self.assertTrue(entries[-1]["end"])
                 self.assertNotIn("credential", recording_path.read_text())
-                self.assertNotIn("9"*64, recording_path.read_text())
                 self.assertTrue(all(type(entry["received_host_monotonic_ns"]) is int for entry in entries[:-1]))
 
     def test_video_capability_is_scoped_and_not_recorded(self):
-        self.exercise(pair=False, video="valid", record=True)
+        self.exercise(video="valid", record=True)
 
     def test_bad_optional_video_capability_does_not_stop_sensors(self):
-        self.exercise(pair=False, video="invalid")
-
-    def test_pair_and_live_telemetry(self):
-        self.exercise()
+        self.exercise(video="invalid")
 
     def test_arcore_poses_alignment_command_and_recording(self):
-        self.exercise(pair=False, arcore=True, record=True)
+        self.exercise(arcore=True, record=True)
 
     def test_authenticated_wearer_presence_defaults_off_then_follows_monitor(self):
-        self.exercise(pair=False, presence=True)
+        self.exercise(presence=True)
 
     def test_pinned_reconnect(self):
-        self.exercise(pair=False)
+        self.exercise()
 
     def test_authenticated_fullscreen_marker_state_and_recording(self):
-        self.exercise(pair=False, marker=True, record=True)
+        self.exercise(marker=True, record=True)
 
     def test_opt_in_recording_receives_validated_tls_evidence(self):
         self.exercise(record=True)
 
     def test_changed_identity_never_receives_credential(self):
-        self.exercise(pair=False, wrong_pin=True)
-
-    def test_rejected_pair_is_not_saved(self):
-        self.exercise(approve=False)
+        self.exercise(wrong_pin=True)
 
     def test_revoked_credential_does_not_stream(self):
-        self.exercise(pair=False, reject_credential=True)
+        self.exercise(reject_credential=True)
 
     def test_immediate_eof_identifies_tls_handshake_stage(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -356,17 +304,18 @@ class TLSTests(unittest.TestCase):
             server = threading.Thread(target=close_without_handshake)
             server.start()
             notices = []
-            client = PhoneLink(PairingStore(Path(directory) / "pairing.json"),
-                               lambda kind, value: notices.append((kind, value)), lambda *_: True)
+            store = PairingStore(Path(directory) / "pairing.json")
+            store.save({"pin": self.pin, "credential": "a" * 64})
+            client = PhoneLink(store, lambda kind, value: notices.append((kind, value)))
             port = listener.getsockname()[1]
-            client.run("127.0.0.1", pair=True, port=port)
+            client.run("127.0.0.1", port=port)
             server.join(5)
             self.assertFalse(server.is_alive())
             errors = [value for kind, value in notices if kind == "error"]
             self.assertEqual(len(errors), 1)
             self.assertIn("TLS handshake", errors[0])
             self.assertIn("phone APK", errors[0])
-            self.assertIsNone(client.store.load())
+            self.assertEqual(store.load()["pin"], self.pin)
 
 
 if __name__ == "__main__":

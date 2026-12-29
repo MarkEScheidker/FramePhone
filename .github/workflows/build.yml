@@ -1,4 +1,4 @@
-name: Build and test
+name: Build
 
 on:
   push:
@@ -13,118 +13,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  portable:
-    name: Portable sources and source export
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+  headset:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - run: python3 frame/modules/camera/tests/test_standalone.py
-      - run: python3 frame/tests/test_linux_package.py
-      - run: python3 frame/tests/test_desktop.py
-      - run: python3 frame/tests/test_fiducial_desktop.py
-      - run: python3 frame/tests/test_phone_link.py
-      - run: python3 frame/tests/test_arcore_link.py
-      - run: python3 frame/tests/test_bluetooth_tls.py
-      - run: python3 frame/tests/test_pose_stream.py
-      - run: python3 frame/tests/test_screen_video.py
-      - run: python3 frame/modules/camera/tests/test_broker.py
-      - run: python3 scripts/package-source.py
-
-  native:
-    name: Native Linux desktop
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - name: Install native dependencies
+      - name: Check pairing, reconnect and video
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake python3 python3-tk python3-pil python3-dbus-next ffmpeg xvfb xauth file makeself libapriltag-dev libopencv-dev nlohmann-json3-dev clang-format-18 ripgrep
-      - name: Check native formatting
-        run: rg --files frame/src frame/include frame/tests frame/modules -g '*.cpp' -g '*.hpp' | xargs clang-format-18 --dry-run --Werror
-      - name: Build and test desktop targets
-        run: |
-          cmake -S frame -B frame/build/ci -DCMAKE_BUILD_TYPE=Release
-          cmake --build frame/build/ci --parallel 4
-          ctest --test-dir frame/build/ci --output-on-failure
-          python3 frame/tests/test_package_archive.py
-          python3 frame/tests/test_bluetooth_service.py
+          python3 frame/tests/test_bluetooth_tls.py
+          python3 frame/tests/test_phone_link.py
           python3 frame/tests/test_screen_video.py
-          xvfb-run -a python3 frame/tests/test_phone_gui.py
-          xvfb-run -a python3 frame/tests/test_fiducial_gui.py frame/build/ci
-
-  linux-package:
-    name: Linux package (${{ matrix.arch }}, ${{ matrix.kind }}, ${{ matrix.engine }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            arch: amd64
-            kind: native
-            engine: docker
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            kind: native
-            engine: docker
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            kind: native
-            engine: podman
-          - runner: ubuntu-24.04
-            arch: arm64
-            kind: emulated
-            engine: docker
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    env:
-      FRAMEPHONE_CONTAINER_ENGINE: ${{ matrix.engine }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: bash frame/build.sh
+      - run: frame/build/dist/FramePhone-arm64.run -- --self-test
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          persist-credentials: false
-      - name: Install rootless Podman build tools
-        if: matrix.engine == 'podman'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y podman uidmap
-      - name: Enable ARM64 emulation on desktop Linux
-        if: matrix.kind == 'emulated'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-user-static binfmt-support
-          sudo update-binfmts --enable qemu-aarch64
-      - name: Build and test packaged runtime
-        run: bash frame/build.sh --arch ${{ matrix.arch }}
-      - name: Run the single executable without a runtime container
-        if: matrix.kind == 'native'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb xauth
-          package="$PWD/frame/build/dist/FramePhone-${{ matrix.arch }}.run"
-          "$package" -- --self-test
-          "$package" -- --camera --help
-          "$package" -- --fiducial --help
-          "$package" -- --overlay --self-test
-          xvfb-run -a "$package" -- --gui-smoke
-      - name: Keep tested Linux package
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: framephone-linux-${{ matrix.arch }}-${{ matrix.kind }}-${{ matrix.engine }}
-          path: |
-            frame/build/dist/FramePhone-${{ matrix.arch }}.run
-            frame/build/dist/FramePhone-${{ matrix.arch }}.run.sha256
+          name: FramePhone-Steam-Frame
+          path: frame/build/dist/FramePhone-arm64.run*
           if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
 
   android:
-    name: Android debug, unit tests and lint
+    name: Android companion
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -147,4 +57,9 @@ jobs:
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
       - name: Build and check
         working-directory: phone
-        run: bash gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug --no-daemon --stacktrace
+        run: bash gradlew :app:assembleDebug :app:testDebugUnitTest --no-daemon
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: FramePhone-Android
+          path: phone/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

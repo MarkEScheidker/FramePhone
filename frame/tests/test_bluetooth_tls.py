@@ -6,7 +6,6 @@ import struct
 import sys
 import tempfile
 import unittest
-import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'desktop'))
 from bluetooth_link import BluetoothLink
@@ -200,7 +199,8 @@ class BluetoothTlsTests(unittest.TestCase):
         connection = self.enroll()
         connection.tls.send_json(dict(op='route', host='192.168.1.11'))
         data = bytearray(connection.tls.take(32768)); data[-1] ^= 1
-        with self.assertRaises(ssl.SSLError): self.link.receive(DEVICE, ADDRESS, data, fragmented=False)
+        with self.assertRaises(ssl.SSLError):
+            self.link.receive(DEVICE, ADDRESS, struct.pack('<HHH', 1, 0, len(data)) + data)
 
     def test_unverified_binary_data_is_rejected(self):
         connection = Connection(self.link)
@@ -219,23 +219,6 @@ class BluetoothTlsTests(unittest.TestCase):
         self.assertEqual(self.store.load(), saved)
         connection.send(op='ready', host='192.168.1.10')
         with self.assertRaises(ValueError): connection.step()
-
-    def test_encrypted_motion_requires_the_authenticated_wifi_session(self):
-        connection = self.enroll()
-        session = str(uuid.UUID(int=1)); received = []
-        connection.send(op='bind', session=session)
-        connection.until(lambda: any(m['op'] == 'bound' for m in connection.messages))
-        self.assertIsNone(self.link.peer.bound_session)
-        self.link.authorize(session, lambda *values: received.append(values))
-        connection.send(op='bind', session=session)
-        connection.until(lambda: self.link.peer.bound_session == session)
-        packet = struct.pack('<4sBBBB16s16s16sQQQQ7f', b'FPBT', 1, 0, 0, 0,
-            uuid.UUID(session).bytes, uuid.UUID(int=2).bytes, uuid.UUID(int=3).bytes,
-            1, 1000, 900, 0, 0, 0, -.4, 0, 0, 0, 1)
-        connection.tls.send(b'\1'+packet)
-        connection.until(lambda: bool(received))
-        self.assertEqual(received[0][0]['seq'], 1)
-        self.assertAlmostEqual(received[0][0]['translation_m'][2], -.4)
 
     def test_fragment_bounds_and_order(self):
         fragments = ControlFragments()

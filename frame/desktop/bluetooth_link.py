@@ -1,4 +1,4 @@
-"""No-code Bluetooth bonding, followed by verified TLS enrollment and encrypted poses."""
+"""Bluetooth bonding, verified TLS enrollment and Wi-Fi route exchange."""
 import asyncio
 import hmac
 import ipaddress
@@ -7,9 +7,8 @@ import os
 import re
 import threading
 import time
-import uuid
 
-from bluetooth_protocol import SERVICE, CONTROL, POSE, ControlFragments, decode_pose
+from bluetooth_protocol import SERVICE, CONTROL, ControlFragments
 from bluetooth_tls import TlsStream, verification_code
 
 
@@ -26,7 +25,6 @@ class Peer:
         self.enrolled = False
         self.nonce = ''
         self.mode = None
-        self.bound_session = None
         self.snapshot = b''
         self.deadline = time.monotonic()+120
 
@@ -39,7 +37,7 @@ class BluetoothLink:
         self.stopped = threading.Event()
         self.ready = threading.Event()
         self.thread = None
-        self.peer = self.expected = self.pairing = None
+        self.peer = self.pairing = None
         self.fragments = ControlFragments()
         self.candidate = None
         self._disconnect_radio = None
@@ -53,17 +51,6 @@ class BluetoothLink:
         saved = current_pairing(self.store)
         return not saved or saved.get('bluetooth_address') == address
 
-    def authorize(self, session, receive):
-        with self.lock:
-            self.expected = session, receive
-
-    def revoke(self, session):
-        with self.lock:
-            if self.expected and self.expected[0] == session:
-                self.expected = None
-                if self.peer:
-                    self.peer.bound_session = None
-
     def _clear_prompt(self):
         if self.pairing:
             request, self.pairing = self.pairing, None
@@ -74,7 +61,7 @@ class BluetoothLink:
             device = self.peer.device if self.peer else None
             self._clear_prompt()
             self.store.forget()
-            self.peer = self.expected = self.candidate = None
+            self.peer = self.candidate = None
             self.fragments = ControlFragments()
         if self.ready.is_set():
             self.status = 'Bluetooth ready — pair a phone'
@@ -112,10 +99,10 @@ class BluetoothLink:
                 raise ValueError('Invalid Bluetooth read offset')
             return peer.snapshot[offset:]
 
-    def receive(self, device, address, value, fragmented=True):
+    def receive(self, device, address, value):
         with self.lock:
             peer = self._peer(device, address)
-            data = self.fragments.receive(device, value) if fragmented else value
+            data = self.fragments.receive(device, value)
             if data is None:
                 return
             messages = peer.tls.feed(data)
@@ -128,23 +115,12 @@ class BluetoothLink:
                 else:
                     self._begin_pairing(peer)
             for message in messages:
-                if not message:
-                    raise ValueError('Empty Bluetooth TLS message')
-                if message[0] == 1:
-                    if not peer.authenticated or not self.expected or peer.bound_session != self.expected[0]:
-                        raise ValueError('Unverified Bluetooth pose')
-                    pose, gyro = decode_pose(message[1:])
-                    if pose['session'] != peer.bound_session:
-                        raise ValueError('Bluetooth pose belongs to another session')
-                    self.expected[1](pose, gyro, time.monotonic_ns())
-                elif message[0] == 0:
-                    self._message(peer, json.loads(message[1:]))
-                else:
-                    raise ValueError('Unknown Bluetooth TLS message type')
+                if not message or message[0] != 0:
+                    raise ValueError('Expected a Bluetooth control message')
+                self._message(peer, json.loads(message[1:]))
 
     def _begin_pairing(self, peer):
         peer.authenticated = peer.local_approved = peer.phone_approved = peer.enrolled = False
-        peer.bound_session = None
         peer.nonce = os.urandom(32).hex()
         peer.mode = 'pair'
         peer.tls.send_json(dict(op='hello', version=2, mode='pair', nonce=peer.nonce))
@@ -159,7 +135,7 @@ class BluetoothLink:
             code = verification_code(peer.tls.pin, peer.nonce, message.get('nonce'))
             request = dict(device=peer.device, code=code, accepted=False, event=threading.Event())
             self.pairing = request
-            self.status = 'Compare the hash on both devices'
+            self.status = 'Compare the code on both devices'
             self.notify('bluetooth_pairing', request)
         elif op == 'confirm' and peer.mode == 'pair':
             peer.phone_approved = message.get('accepted') is True
@@ -176,7 +152,6 @@ class BluetoothLink:
                                  bluetooth=True, bluetooth_version=2))
             peer.enrolled = True
             self._clear_prompt()
-            self.expected = None
             self.notify('bluetooth_replaced', None)
             peer.tls.send_json(dict(op='enrolled'))
         elif op == 'ready' and peer.mode in ('pair', 'reconnect'):
@@ -190,13 +165,6 @@ class BluetoothLink:
             self._route(peer, message.get('host', ''))
         elif op == 'route' and peer.authenticated:
             self._route(peer, message.get('host', ''))
-        elif op == 'bind' and peer.authenticated:
-            session = str(uuid.UUID(message['session']))
-            accepted = bool(self.expected and self.expected[0] == session)
-            peer.bound_session = session if accepted else None
-            peer.tls.send_json(dict(op='bound', accepted=accepted, session=session))
-            if accepted:
-                self.status = 'Tracking over encrypted Bluetooth'
         else:
             raise ValueError('Unexpected Bluetooth message')
 
@@ -323,18 +291,17 @@ class BluetoothLink:
                 def Includes(self) -> 'ao': return []
 
             class Characteristic(ServiceInterface):
-                def __init__(self, control):
-                    super().__init__('org.bluez.GattCharacteristic1'); self.control = control
+                def __init__(self):
+                    super().__init__('org.bluez.GattCharacteristic1')
                 @dbus_property(access=PropertyAccess.READ)
-                def UUID(self) -> 's': return CONTROL if self.control else POSE
+                def UUID(self) -> 's': return CONTROL
                 @dbus_property(access=PropertyAccess.READ)
                 def Service(self) -> 'o': return service_path
                 @dbus_property(access=PropertyAccess.READ)
                 def Flags(self) -> 'as':
-                    return ['read', 'write', 'encrypt-read', 'encrypt-write'] if self.control else ['write-without-response', 'encrypt-write']
+                    return ['read', 'write', 'encrypt-read', 'encrypt-write']
                 @method()
                 async def ReadValue(self, options: 'a{sv}') -> 'ay':
-                    if not self.control: raise DBusError('org.bluez.Error.NotPermitted', 'Write only')
                     device = options['device'].value
                     address = await device_info(device, paired=True)
                     try: return owner.read(device, address, options.get('offset', Variant('q', 0)).value)
@@ -343,7 +310,7 @@ class BluetoothLink:
                 async def WriteValue(self, value: 'ay', options: 'a{sv}'):
                     device = options['device'].value
                     address = await device_info(device, paired=True)
-                    try: owner.receive(device, address, bytes(value), fragmented=self.control)
+                    try: owner.receive(device, address, bytes(value))
                     except Exception as error:
                         owner.disconnected(device)
                         owner.status = f'Secure Bluetooth failed ({type(error).__name__}) — connect again'
@@ -404,8 +371,7 @@ class BluetoothLink:
                 "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path_namespace='"+adapter+"'")
             bus.export(base, ServiceInterface('com.framephone.BluetoothApplication1'))
             bus.export(service_path, Service())
-            bus.export(service_path+'/control', Characteristic(True))
-            bus.export(service_path+'/pose', Characteristic(False))
+            bus.export(service_path+'/control', Characteristic())
             bus.export(base+'/agent', Agent())
             bus.export(base+'/advertisement', Advertisement())
             agent = bus.get_proxy_object(bluez_owner, '/org/bluez', await bus.introspect(bluez_owner, '/org/bluez')).get_interface('org.bluez.AgentManager1')

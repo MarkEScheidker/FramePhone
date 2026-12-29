@@ -2,7 +2,7 @@ FROM docker.io/library/ubuntu:24.04 AS builder
 ARG BUILD_JOBS=2
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    g++ cmake make python3 ca-certificates libapriltag-dev libopencv-calib3d-dev \
+    curl g++ cmake make python3 ca-certificates libapriltag-dev libopencv-calib3d-dev \
     libopencv-imgproc-dev nlohmann-json3-dev makeself \
     && rm -rf /var/lib/apt/lists/*
 COPY LICENSE /src/LICENSE
@@ -11,22 +11,20 @@ RUN FRAMEPHONE_BUILD_JOBS="$BUILD_JOBS" FRAMEPHONE_INSTALL_DIR=/opt/framephone \
     bash /src/frame/pack/build-native.sh
 RUN install -Dm644 /usr/share/doc/nlohmann-json3-dev/copyright \
     /opt/framephone/share/framephone/third_party/nlohmann-json-copyright
-RUN cc -O2 -std=gnu11 -static -Wall -Wextra -o /opt/framephone/bin/framephone-camd \
-    /src/frame/modules/camera/broker/camd.c \
-    /src/frame/modules/camera/broker/tp.c \
-    /src/frame/modules/camera/broker/xrcams.c -lm \
-    && /opt/framephone/bin/framephone-camd --help
 RUN cp -a /src/frame/desktop /opt/framephone/desktop
+RUN curl -fsSL --retry 3 https://github.com/Genymobile/scrcpy/releases/download/v3.3.4/scrcpy-server-v3.3.4 -o /opt/framephone/scrcpy-server \
+    && echo '8588238c9a5a00aa542906b6ec7e6d5541d9ffb9b5d0f6e1bc0e365e2303079e  /opt/framephone/scrcpy-server' | sha256sum -c -
 FROM docker.io/library/ubuntu:24.04 AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libapriltag3t64 libopencv-calib3d406t64 ffmpeg python3-tk python3-pil python3-dbus-next ca-certificates \
+    libapriltag3t64 libopencv-calib3d406t64 ffmpeg adb python3-zeroconf python3-tk python3-pil python3-dbus-next ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /opt/framephone /opt/framephone
+RUN adb help | grep -q 'pair HOST' && python3 -c 'import zeroconf'
 RUN dpkg-query -W -f='${binary:Package}\t${Version}\t${Architecture}\n' \
     > /opt/framephone/share/framephone/runtime-packages.txt
 LABEL org.opencontainers.image.title="FramePhone" \
-      org.opencontainers.image.description="Fullscreen AprilTag stereo tracking and VR test surface" \
+      org.opencontainers.image.description="Android screen mirroring and tracking for Steam Frame" \
       org.opencontainers.image.licenses="MIT"
 ENTRYPOINT ["/opt/framephone/bin/framephone-fiducial"]
 CMD ["--help"]

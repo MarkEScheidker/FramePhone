@@ -19,14 +19,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import com.example.framephone.Fiducial
 import com.example.framephone.tracking.ArPoseState
-import com.example.framephone.bluetooth.BluetoothPose
-import com.example.framephone.video.ScreenVideo
+import com.example.framephone.bluetooth.BluetoothLink
+import android.app.KeyguardManager
+import android.os.PowerManager
+import java.io.File
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 import kotlin.concurrent.thread
 
 data class LinkStatus(val running: Boolean = false, val message: String = "Stopped",
-    val address: String = "", val paired: String? = null, val connected: Boolean = false)
+    val address: String = "", val paired: String? = null, val connected: Boolean = false, val mirroring: Boolean = false)
 
 class PhoneServer(private val context: Context, private val store: SettingsStore,
     private val dimensions: PhoneDimensions, private val publish: (LinkStatus) -> Unit) {
@@ -37,7 +39,7 @@ class PhoneServer(private val context: Context, private val store: SettingsStore
     @Volatile private var stage = "startup"
     @Volatile private var tlsReady = false
     private fun update(message: String, connected: Boolean = false) {
-        status = status.copy(message = message, paired = store.pairedName(), connected = connected)
+        status = status.copy(message = message, paired = store.pairedName(), connected = connected, mirroring = false)
         if (running) publish(status)
     }
     fun start() = thread(name = "phone-tls") {
@@ -52,10 +54,7 @@ class PhoneServer(private val context: Context, private val store: SettingsStore
             update("Checking this phone's TLS identity…")
             val tls = identity.context()
             TlsSelfCheck.verify(tls, identity.pin)
-            BluetoothPose.identity(tls, identity.pin, "")
-            runCatching { ScreenVideo.start(context, tls) }.onFailure {
-                ScreenVideo.status = "Screen service unavailable: ${it.javaClass.simpleName}"
-            }
+            BluetoothLink.identity(tls, identity.pin, "")
             if (!running) return@thread
             stage = "LAN listener"
             val listener = tls.serverSocketFactory.createServerSocket(Protocol.PORT) as SSLServerSocket
@@ -73,7 +72,7 @@ class PhoneServer(private val context: Context, private val store: SettingsStore
                     .sortedBy { if (it.name.startsWith("wlan")) 0 else 1 }
                     .flatMap { it.inetAddresses.toList() }.firstOrNull { it is Inet4Address && it.isSiteLocalAddress }
                     ?.hostAddress.orEmpty()
-                BluetoothPose.identity(tls, identity.pin, endpoint)
+                BluetoothLink.identity(tls, identity.pin, endpoint)
                 if (endpoint.isEmpty() && !status.message.startsWith("Wi-Fi unavailable"))
                     update("Wi-Fi unavailable — connect both devices to the same network")
                 else if (endpoint.isNotEmpty() && status.message.startsWith("Wi-Fi unavailable"))
@@ -130,6 +129,12 @@ class PhoneServer(private val context: Context, private val store: SettingsStore
         require(running && store.pairedName() != null)
         val session = UUID.randomUUID().toString()
         stage = "sensor startup"
+        val power = context.getSystemService(PowerManager::class.java)
+        val keyguard = context.getSystemService(KeyguardManager::class.java)
+        // The headset must read this fresh, non-secret session ID over its paired ADB link.
+        val proof = context.getExternalFilesDir(null)?.let { File(it, "frame-session") }
+        val mirror = hello.optBoolean("wireless_mirror_v1") && proof != null &&
+            runCatching { proof.writeText(session) }.isSuccess
         val feed = SensorFeed(context)
         try {
             Protocol.write(output, JSONObject().put("type", "profile").put("version", Protocol.VERSION)
@@ -138,7 +143,7 @@ class PhoneServer(private val context: Context, private val store: SettingsStore
                 .put("sensors", feed.capabilities)
                 .put("marker_state_v1", true)
                 .put("headset_presence_v1", true)
-                .apply { if (hello.optBoolean("screen_video_v1") && ScreenVideo.available()) put("screen_video_v1", ScreenVideo.authorize(session)) }
+                .put("wireless_mirror_v1", mirror)
                 .put("arcore_pose_v1", hello.optBoolean("arcore_pose_v1"))
                 .put("automatic_marker_v1", hello.optBoolean("arcore_pose_v1"))
                 .apply { runCatching { Fiducial.currentProfile(context) }
@@ -160,6 +165,11 @@ class PhoneServer(private val context: Context, private val store: SettingsStore
                             "headset_presence" -> {
                                 require(message.getString("session") == session && message.get("worn") is Boolean)
                                 ArPoseState.headsetPresence(message.getBoolean("worn"))
+                                val sharing = message.optBoolean("mirroring")
+                                if (status.mirroring != sharing && running && alive.get()) {
+                                    status = status.copy(mirroring = sharing)
+                                    publish(status)
+                                }
                             }
                             "alignment_accepted" -> {
                                 require(hello.optBoolean("arcore_pose_v1") && message.getString("session") == session)
@@ -200,7 +210,7 @@ class PhoneServer(private val context: Context, private val store: SettingsStore
                     val displayed = Fiducial.displayed
                     if (hello.optBoolean("marker_state_v1") && (displayed != lastDisplayed || now - stateAt >= 250)) {
                         Protocol.write(output, JSONObject().put("type", "marker_state").put("session", session)
-                            .put("displayed", displayed)
+                            .put("displayed", displayed).put("unlocked", power.isInteractive && !keyguard.isKeyguardLocked)
                             .apply { runCatching { Fiducial.currentProfile(context) }.getOrNull()?.let { put("fiducial", it) } })
                         stateAt = now
                         lastDisplayed = displayed
@@ -213,12 +223,14 @@ class PhoneServer(private val context: Context, private val store: SettingsStore
                 reader.join(1000)
                 watchdog.join(1000)
             }
-        } finally { ScreenVideo.endSession(); feed.close() }
+        } finally {
+            feed.close()
+            runCatching { if (proof?.readText() == session) proof.delete() }
+        }
     }
     fun close() {
         synchronized(this) { running = false }
         runCatching { client?.close() }
         runCatching { server?.close() }
-        ScreenVideo.close()
     }
 }

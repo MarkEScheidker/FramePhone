@@ -17,24 +17,20 @@ import time
 
 PORT = 47643
 MAX_MESSAGE = 65536
-DISCOVERY = b"FRAMEPHONE_DISCOVER_V1"
 SENSORS = {"gyro": "rad/s", "accel": "m/s^2", "mag": "uT"}
 PHONE_ERRORS = {
-    "pairing_closed": "The phone's pairing window expired. Use Details → Pair using Wi-Fi on the phone, then Pair new phone here.",
-    "pairing_rejected_or_expired": "Pairing was rejected or timed out. Reopen pairing and approve matching fingerprints on both screens.",
     "authentication_failed": "The phone rejected the saved pairing. Start new pairing on both devices.",
     "protocol_error": "The phone could not process this connection. Check its connection status and update both apps.",
 }
 
 
-def fingerprint(pin):
-    return " ".join(pin[i:i + 4].upper() for i in range(0, 16, 4))
-
-
 def read_message(sock):
+    deadline = time.monotonic() + 8
     def exact(size):
         result = bytearray()
         while len(result) < size:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Phone message timed out")
             chunk = sock.recv(size - len(result))
             if not chunk:
                 raise ConnectionError("Phone closed the connection")
@@ -64,12 +60,6 @@ def write_message(sock, message):
 
 def hex_string(value, size=64):
     return isinstance(value, str) and len(value) == size and all(c in "0123456789abcdef" for c in value)
-
-
-def pairing_fingerprint(pin, client_nonce, phone_nonce):
-    if not all(hex_string(value) for value in (pin, client_nonce, phone_nonce)):
-        raise ValueError("Invalid pairing nonce")
-    return fingerprint(hashlib.sha256((pin + client_nonce + phone_nonce).encode("ascii")).hexdigest())
 
 
 class PairingStore:
@@ -105,45 +95,6 @@ class PairingStore:
 
     def forget(self):
         self.path.unlink(missing_ok=True)
-
-
-def discover(timeout=3.0, targets=None):
-    """Untrusted endpoint hints. Auth never uses a discovery-supplied identity."""
-    found = {}
-    destinations = set(targets or ["255.255.255.255"])
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-        udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        udp.bind(("", 0))
-        udp.settimeout(0.2)
-        if targets is None:
-            # Directed broadcasts also work on hosts with more than one NIC.
-            import fcntl
-            for _, interface in socket.if_nameindex():
-                try:
-                    info = fcntl.ioctl(udp, 0x8919, struct.pack("256s", interface.encode()[:15]))
-                    destinations.add(socket.inet_ntoa(info[20:24]))
-                except OSError:
-                    pass
-        end, next_send = time.monotonic() + timeout, 0
-        while time.monotonic() < end:
-            if time.monotonic() >= next_send:
-                for address in destinations:
-                    try:
-                        udp.sendto(DISCOVERY, (address, PORT))
-                    except OSError:
-                        pass
-                next_send = time.monotonic() + 1
-            try:
-                raw, (host, _) = udp.recvfrom(2048)
-                message = json.loads(raw)
-                if (isinstance(message, dict) and message.get("service") == "framephone"
-                        and message.get("version") == 1 and message.get("port") == PORT):
-                    name = str(message.get("name", "Phone"))[:60]
-                    found[host] = {"host": host, "name": "".join(c for c in name if c.isprintable()),
-                                   "pairing": message.get("pairing") is True}
-            except (socket.timeout, ValueError, UnicodeError):
-                continue
-    return list(found.values())
 
 
 def integer(value):
@@ -385,8 +336,8 @@ class Telemetry:
 
 
 class PhoneLink:
-    def __init__(self, store, notify, confirm):
-        self.store, self.notify, self.confirm = store, notify, confirm
+    def __init__(self, store, notify):
+        self.store, self.notify = store, notify
         self.stopped = threading.Event()
         self.sock = None
         self.lock = threading.Lock()
@@ -398,7 +349,8 @@ class PhoneLink:
         self.retryable = False
         self.headset = (False, 0)
         self.video = None
-        self.video_endpoint = None
+        self.mirror = None
+        self.unlocked_at = 0
         self.video_error = ""
 
     def headset_presence(self, worn, updated_host_ns):
@@ -411,8 +363,11 @@ class PhoneLink:
             if not self.profile or not self.profile.get("headset_presence_v1") or not self.telemetry:
                 return None
             worn, stamp = self.headset
-            return {"type": "headset_presence", "session": self.telemetry.session,
-                    "worn": worn and 0 <= now-stamp <= 1_000_000_000}
+            message = {"type": "headset_presence", "session": self.telemetry.session,
+                       "worn": worn and 0 <= now-stamp <= 1_000_000_000}
+            if self.video and self.video.streaming and self.can_mirror():
+                message["mirroring"] = True
+            return message
 
     def alignment_command(self, kind, generation, acquisition):
         if kind not in ("alignment_accepted", "alignment_lost"):
@@ -428,16 +383,22 @@ class PhoneLink:
         except queue.Full:
             return False
 
+    def can_mirror(self):
+        now = time.monotonic_ns()
+        worn, updated = self.headset
+        return (not self.stopped.is_set() and worn and 0 <= now-updated < 1_000_000_000
+                and 0 <= now-self.unlocked_at < 800_000_000 and self.unlocked_at != 0)
+
     def start_video(self, metadata):
+        from screen_video import ScreenVideo
         self.stop_video()
         with self.lock:
-            endpoint = self.video_endpoint
-        if endpoint:
-            from screen_video import ScreenVideo
-            self.video = ScreenVideo(*endpoint, metadata)
+            if self.mirror and not self.mirror.stopped.is_set() and not self.stopped.is_set():
+                self.video = ScreenVideo(self.mirror, self.can_mirror, metadata)
 
     def stop_video(self):
-        video, self.video = self.video, None
+        with self.lock:
+            video, self.video = self.video, None
         if video:
             video.close()
 
@@ -459,6 +420,9 @@ class PhoneLink:
 
     def stop(self):
         self.stopped.set()
+        mirror = self.mirror
+        if mirror:
+            mirror.stopped.set()
         self.stop_video()
         sock = self.sock
         if sock:
@@ -470,7 +434,7 @@ class PhoneLink:
 
     def snapshot(self):
         with self.lock:
-            if not self.telemetry:
+            if not self.telemetry or self.stopped.is_set():
                 return None
             now = time.monotonic_ns()
             result = self.telemetry.snapshot(now)
@@ -484,18 +448,16 @@ class PhoneLink:
             now = time.monotonic_ns()
             return self.telemetry.pose_packet(now, compact=True) if self.telemetry else None
 
-    def run(self, host, pair=False, port=PORT):
+    def run(self, host, port=PORT):
         phase = "connection setup"
         try:
             ipaddress.IPv4Address(host)
-            saved = None if pair else self.store.load()
-            if not pair and not saved:
-                raise ValueError("No saved phone. Start pairing on the phone, then choose Pair new phone.")
-            self.notify("status", "Connecting…")
+            saved = self.store.load()
+            if not saved:
+                raise ValueError("Pair the phone over Bluetooth first.")
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             context.minimum_version = ssl.TLSVersion.TLSv1_3
-            # First enrollment is authenticated by physical fingerprint comparison.
-            # Reconnect checks the full persisted pin before sending any credential.
+            # Check the Bluetooth-enrolled certificate before sending the credential.
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
             with socket.create_connection((host, port), timeout=5) as raw:
@@ -505,37 +467,18 @@ class PhoneLink:
                     self.sock = sock
                     if self.stopped.is_set():
                         return
-                    phase = "pairing request" if pair else "reconnect authentication"
+                    phase = "reconnect authentication"
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     pin = hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest()
-                    if saved and pin != saved["pin"]:
+                    if pin != saved["pin"]:
                         raise ValueError("Phone identity changed. No credential sent. Verify the phone and pair again.")
-                    hello = {"type": "hello", "version": 1, "mode": "pair" if pair else "reconnect",
+                    hello = {"type": "hello", "version": 1, "mode": "reconnect",
+                             "credential": saved["credential"],
                              "marker_state_v1": True,
                              "arcore_pose_v1": True,
-                             "screen_video_v1": True,
+                             "wireless_mirror_v1": True,
                              "name": socket.gethostname()[:60]}
-                    if saved:
-                        hello["credential"] = saved["credential"]
-                    else:
-                        hello["nonce"] = os.urandom(32).hex()
                     write_message(sock, hello)
-                    if pair:
-                        message = read_message(sock)
-                        if message.get("type") != "pairing":
-                            raise ValueError("Phone is not accepting pairing")
-                        accepted = self.confirm(pairing_fingerprint(pin, hello["nonce"], message.get("nonce")), self.stopped)
-                        if not accepted or self.stopped.is_set():
-                            raise ValueError("Pairing cancelled; no phone saved")
-                        write_message(sock, {"type": "confirm", "accepted": True})
-                        phase = "pairing approval"
-                        self.notify("status", "Approve the matching fingerprint on the phone…")
-                        sock.settimeout(65)
-                        message = read_message(sock)
-                        if message.get("type") != "paired" or not hex_string(message.get("credential")):
-                            raise ValueError("Phone did not approve pairing")
-                        saved = {"pin": pin, "credential": message["credential"], "host": host}
-                        self.store.save(saved)
                     sock.settimeout(4)
                     phase = "sensor startup"
                     profile = read_message(sock)
@@ -545,16 +488,11 @@ class PhoneLink:
                         self.telemetry = telemetry
                         self.profile = profile
                         self.profile_received_ns = profile_received_ns
-                        capability = profile.get("screen_video_v1")
-                        if capability is not None:
-                            from screen_video import descriptor
-                            try:
-                                self.video_endpoint = (host, pin, telemetry.session, descriptor(capability))
-                            except ValueError:
-                                self.video_error = "Screen video capability rejected"
-                    if saved.get("host") != host:
-                        saved["host"] = host
-                        self.store.save(saved)
+                        if profile.get("wireless_mirror_v1") is True:
+                            from mirror import Mirror
+                            self.mirror = Mirror(self.store.path.parent, host, telemetry.session, pin)
+                        else:
+                            self.video_error = "Update the phone app and reconnect."
                     self.notify("connected", host)
                     self.notify("status", "Connected — receiving phone sensors")
                     phase = "sensor streaming"
@@ -581,6 +519,8 @@ class PhoneLink:
                         message = read_message(sock)
                         now = time.monotonic_ns()
                         with self.lock:
+                            if message.get("type") == "marker_state" and message.get("session") == telemetry.session:
+                                self.unlocked_at = now if message.get("unlocked") is True else 0
                             if message.get("type") == "pong":
                                 telemetry.clock_reply(message, now, pending)
                             else:
@@ -599,10 +539,13 @@ class PhoneLink:
                 else:
                     self.notify("error", str(error) if isinstance(error, (OSError, ValueError)) else "Malformed phone telemetry")
         finally:
+            if self.mirror:
+                self.mirror.stopped.set()
             self.stop_video()
             self.sock = None
             with self.lock:
-                self.video_endpoint = None
+                self.mirror = None
+                self.unlocked_at = 0
                 self.telemetry = None
                 self.profile = None
                 self.profile_received_ns = None

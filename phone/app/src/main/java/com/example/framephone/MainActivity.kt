@@ -1,6 +1,6 @@
 package com.example.framephone
 
-import com.example.framephone.bluetooth.BluetoothPose
+import com.example.framephone.bluetooth.BluetoothLink
 import com.example.framephone.bluetooth.CompanionSetup
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
@@ -34,8 +34,6 @@ import com.example.framephone.link.TelemetryService
 import com.example.framephone.link.TelemetryState
 import com.example.framephone.tracking.ArPoseService
 import com.example.framephone.tracking.ArPoseState
-import com.example.framephone.video.ScreenVideo
-import com.example.framephone.video.ScreenCaptureService
 import com.google.ar.core.ArCoreApk
 import kotlinx.coroutines.delay
 
@@ -67,6 +65,11 @@ class MainActivity : ComponentActivity() {
                 else -> null
             }
             if (address != null) bluetoothSelected(address, association?.id ?: -1)
+            else if (waiting == "bluetooth_picker" && Build.VERSION.SDK_INT < 33) {
+                pendingConnect = false
+                waiting = ""
+                notice = "No headset selected. Try pairing again."
+            }
         }
     }
     private fun bluetoothSelected(address: String, id: Int) {
@@ -197,31 +200,31 @@ class MainActivity : ComponentActivity() {
         var about by remember { mutableStateOf(false) }
         var touchHelp by remember { mutableStateOf(false) }
         var tracking by remember { mutableStateOf(ArPoseState.status) }
-        var screenSharing by remember { mutableStateOf(ScreenVideo.status) }
-        var capturingScreen by remember { mutableStateOf(ScreenVideo.capturing) }
-        var canShare by remember { mutableStateOf(false) }
         var trackingDetail by remember { mutableStateOf("") }
         var trackingReady by remember { mutableStateOf(false) }
         var timedOut by remember { mutableStateOf(false) }
-        var bluetoothFailure by remember { mutableStateOf(BluetoothPose.lastFailure) }
-        var bluetoothStatus by remember { mutableStateOf(BluetoothPose.status) }
-        var verification by remember { mutableStateOf(BluetoothPose.verification) }
+        var bluetoothFailure by remember { mutableStateOf(BluetoothLink.lastFailure) }
+        var bluetoothStatus by remember { mutableStateOf(BluetoothLink.status) }
+        var verification by remember { mutableStateOf(BluetoothLink.verification) }
         var remembered by remember { mutableStateOf(store.pairedName()) }
         var hasHeadset by remember { mutableStateOf(store.hasHeadset()) }
         var overlayAllowed by remember { mutableStateOf(Settings.canDrawOverlays(this)) }
+        var setup by rememberSaveable { mutableStateOf(false) }
+        var confirmForget by remember { mutableStateOf(false) }
+        LaunchedEffect(pendingConnect) {
+            if (pendingConnect) {
+                delay(120_000)
+                pendingConnect = false
+                waiting = ""
+                notice = "Setup timed out. Tap Connect to try again."
+            }
+        }
         LaunchedEffect(Unit) {
             while (true) {
                 tracking = ArPoseState.status
-                screenSharing = ScreenVideo.status
-                capturingScreen = ScreenVideo.capturing
-                canShare = ScreenVideo.eligible()
-                if (canShare && !capturingScreen &&
-                    lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
-                    ScreenVideo.requestCapture(this@MainActivity, foreground = true)
-                }
-                bluetoothStatus = BluetoothPose.status
-                bluetoothFailure = BluetoothPose.lastFailure
-                verification = BluetoothPose.verification
+                bluetoothStatus = BluetoothLink.status
+                bluetoothFailure = BluetoothLink.lastFailure
+                verification = BluetoothLink.verification
                 remembered = store.pairedName()
                 hasHeadset = store.hasHeadset()
                 trackingDetail = ArPoseState.detail
@@ -236,17 +239,29 @@ class MainActivity : ComponentActivity() {
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text("FramePhone", style = MaterialTheme.typography.headlineLarge)
             Text(when {
-                !status.running -> if (status.message == "Stopped") "Ready to pair" else status.message
-                !status.connected -> status.message
-                timedOut -> "Alignment timed out"
-                !trackingReady -> "Tracking unavailable"
-                else -> tracking
-            }, style = MaterialTheme.typography.titleMedium)
-            Text(bluetoothStatus, style = MaterialTheme.typography.bodyMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                DimensionField("Width (mm)", width, !status.running, Modifier.weight(1f)) { width = it }
-                DimensionField("Height (mm)", height, !status.running, Modifier.weight(1f)) { height = it }
+                verification != null -> "Confirm your headset"
+                pendingConnect -> "Setting up your headset…"
+                !status.running -> if (hasHeadset) "Ready to connect" else "Pair your Steam Frame"
+                !status.connected -> "Looking for your headset…"
+                timedOut || !trackingReady -> "Connected · Tracking paused"
+                status.mirroring -> "Sharing your screen"
+                else -> "Connected"
+            }, style = MaterialTheme.typography.headlineSmall)
+            if (verification == null) Text(when {
+                !status.running && !hasHeadset -> "Open FramePhone on Steam Frame. Enter your phone’s outside dimensions, then allow Bluetooth, camera and overlay access for tracking."
+                !status.running -> "Open FramePhone on your headset and use the same Wi-Fi."
+                !status.connected -> "Keep Bluetooth on and connect both devices to the same Wi-Fi. If pairing stopped, disconnect and try again."
+                timedOut || !trackingReady -> "Tap Retry tracking, then hold your phone in front of the headset."
+                status.mirroring -> "Disconnect to stop sharing with your headset."
+                else -> "Put on the headset and hold your unlocked phone in view."
+            })
+            if (!status.running && (!hasHeadset || details)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    DimensionField("Width (mm)", width, Modifier.weight(1f)) { width = it }
+                    DimensionField("Height (mm)", height, Modifier.weight(1f)) { height = it }
+                }
             }
+            if (pendingConnect) TextButton(onClick = { pendingConnect = false; waiting = "" }) { Text("Cancel setup") }
             Button(onClick = {
                 if (status.running) {
                     pendingConnect = false; waiting = ""
@@ -258,29 +273,34 @@ class MainActivity : ComponentActivity() {
             }, enabled = status.running || !pendingConnect, modifier = Modifier.fillMaxWidth()) {
                 Text(if (status.running) "Disconnect" else if (pendingConnect) "Connecting…" else if (!hasHeadset) "Pair headset" else "Connect")
             }
-            if (hasHeadset || pendingConnect || status.running) TextButton(onClick = {
-                pendingConnect = false; waiting = ""; notice = ""; connectionDetail = ""
-                command("forget")
-            }) { Text("Forget headset") }
             verification?.let { request ->
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("Verify connection", style = MaterialTheme.typography.titleMedium)
                         Text(request.code, style = MaterialTheme.typography.titleLarge, fontFamily = FontFamily.Monospace)
-                        Text(if (request.approved) "Waiting for headset approval" else "Check that this hash matches the headset.")
+                        Text(if (request.approved) "Waiting for headset approval" else "Check that both screens show the same code.")
                         if (!request.approved) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Button(onClick = { BluetoothPose.confirm(request.id, true) }) { Text("Hashes match") }
-                            TextButton(onClick = { BluetoothPose.confirm(request.id, false) }) { Text("Reject") }
+                            Button(onClick = { BluetoothLink.confirm(request.id, true) }) { Text("Codes match") }
+                            TextButton(onClick = { BluetoothLink.confirm(request.id, false) }) { Text("Reject") }
                         }
                     }
                 }
             }
             if (status.connected) {
-                Text(screenSharing, style = MaterialTheme.typography.bodyMedium)
-                TextButton(onClick = {
-                    if (capturingScreen) startService(Intent(this@MainActivity, ScreenCaptureService::class.java).setAction("stop"))
-                    else ScreenVideo.requestCapture(this@MainActivity, foreground = true, manual = true)
-                }, enabled = capturingScreen || canShare) { Text(if (capturingScreen) "Stop sharing" else "Share screen") }
+                TextButton(onClick = { setup = !setup }) { Text(if (setup) "Hide setup" else "Set up wireless mirroring") }
+                if (setup) Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("Wireless debugging gives the headset broad access to your phone. Only pair your own headset on trusted Wi-Fi.")
+                        Text("1. In Settings, open About phone and tap Build number seven times to enable Developer options.")
+                        Text("2. Open Developer options → Wireless debugging. Turn it on, then choose Pair device with pairing code.")
+                        Text("3. On Steam Frame, choose Set up mirroring. Enter the port after the colon and the six-digit code.")
+                        Text("To revoke access, select the headset in Wireless debugging and tap Forget.")
+                        Button(onClick = {
+                            runCatching { startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)) }
+                                .onFailure { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+                        }) { Text("Open developer settings") }
+                    }
+                }
             }
             if (notice.isNotEmpty()) Text(notice, color = MaterialTheme.colorScheme.error)
             if (status.running && !overlayAllowed) {
@@ -294,6 +314,9 @@ class MainActivity : ComponentActivity() {
             TextButton(onClick = { details = !details }) { Text(if (details) "Hide details" else "Details") }
             if (details) {
                 Text(status.message)
+                Text(bluetoothStatus)
+                Text(tracking)
+                if (hasHeadset) TextButton(onClick = { confirmForget = true }) { Text("Forget headset") }
                 if (bluetoothFailure.isNotEmpty()) Text("Last Bluetooth error: $bluetoothFailure")
                 if (status.address.isNotEmpty()) Text("IP: ${status.address}")
                 remembered?.let { Text("Headset: $it") }
@@ -303,6 +326,16 @@ class MainActivity : ComponentActivity() {
                 TextButton(onClick = { about = true }) { Text("About") }
             }
         }
+        if (confirmForget) AlertDialog(onDismissRequest = { confirmForget = false },
+            title = { Text("Forget headset?") },
+            text = { Text("Pair again to reconnect. Also remove the headset in Wireless debugging to revoke debugging access.") },
+            confirmButton = { TextButton(onClick = {
+                confirmForget = false
+                pendingConnect = false
+                waiting = ""
+                command("forget")
+            }) { Text("Forget") } },
+            dismissButton = { TextButton(onClick = { confirmForget = false }) { Text("Cancel") } })
         if (touchHelp) AlertDialog(onDismissRequest = { touchHelp = false }, title = { Text("Show touches") },
             text = { Text("Enable Show taps in Android Developer options. Touch circles also appear in the screen stream. If Developer options is hidden, tap About phone → Build number seven times. This setting applies across the phone.") },
             confirmButton = { TextButton(onClick = {
@@ -321,9 +354,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun DimensionField(label: String, value: String, enabled: Boolean, modifier: Modifier, change: (String) -> Unit) {
-    OutlinedTextField(value, change, label = { Text(label) }, enabled = enabled, singleLine = true,
-        colors = OutlinedTextFieldDefaults.colors(disabledTextColor = MaterialTheme.colorScheme.onSurface,
-            disabledLabelColor = MaterialTheme.colorScheme.onSurfaceVariant),
+private fun DimensionField(label: String, value: String, modifier: Modifier, change: (String) -> Unit) {
+    OutlinedTextField(value, change, label = { Text(label) }, singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = modifier)
 }

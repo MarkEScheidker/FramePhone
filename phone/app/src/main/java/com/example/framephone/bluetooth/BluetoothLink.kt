@@ -20,7 +20,7 @@ import java.util.ArrayDeque
 import javax.net.ssl.SSLContext
 
 /** Bluetooth is a byte transport. TLS and explicit hash approval establish app trust. */
-object BluetoothPose {
+object BluetoothLink {
     data class Verification(val id: String, val code: String, val approved: Boolean = false)
     @Volatile var status = "Bluetooth disconnected"
         internal set
@@ -29,54 +29,37 @@ object BluetoothPose {
     @Volatile var verification: Verification? = null
         internal set
     private var client: BleClient? = null
-    private val gyro = ArrayDeque<BleProtocol.Gyro>()
 
-    @Synchronized fun start(context: Context, latest: (String) -> JSONObject?, bondLost: () -> Unit = {}) {
+    @Synchronized fun start(context: Context, bondLost: () -> Unit = {}) {
         if (client != null || context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) return
         val address = SettingsStore(context).bluetoothAddress() ?: return
-        client = BleClient(context.applicationContext, address, latest, bondLost)
+        client = BleClient(context.applicationContext, address, bondLost)
     }
     @Synchronized fun close() {
         client?.close(); client = null; verification = null
         status = "Bluetooth disconnected"
-        synchronized(gyro) { gyro.clear() }
     }
     @Synchronized fun retryConnection() { client?.refreshRoute() }
     @Synchronized fun identity(tls: SSLContext, pin: String, host: String) { client?.identity(tls, pin, host) }
     @Synchronized fun confirm(id: String, accepted: Boolean) { client?.confirm(id, accepted) }
-    @Synchronized fun session(value: String?) { client?.session(value) }
-    @Synchronized fun isBound() = client?.isBound() == true
-    fun gyro(time: Long, value: FloatArray) {
-        if (value.size != 3 || value.any { !it.isFinite() } || value.sumOf { it.toDouble()*it } > 1225) return
-        synchronized(gyro) {
-            if (gyro.isNotEmpty() && time <= gyro.last.time) return
-            gyro.addLast(BleProtocol.Gyro(time, value.copyOf()))
-            while (gyro.size > 40 || time-gyro.first.time > 200_000_000) gyro.removeFirst()
-        }
-    }
-    internal fun samples(): List<BleProtocol.Gyro> = synchronized(gyro) { gyro.toList() }
 }
 
 @SuppressLint("MissingPermission")
 @Suppress("DEPRECATION")
 private class BleClient(private val context: Context, private val address: String,
-                        private val latest: (String) -> JSONObject?, private val bondLost: () -> Unit) {
+                        private val bondLost: () -> Unit) {
     private val worker = HandlerThread("phone-bluetooth").apply { start() }
     private val handler = Handler(worker.looper)
     private val store = SettingsStore(context)
     @Volatile private var closed = false
-    @Volatile private var bound = false
     private var blocked = false
     private var gatt: BluetoothGatt? = null
     private var control: BluetoothGattCharacteristic? = null
-    private var pose: BluetoothGattCharacteristic? = null
     private var tlsContext: SSLContext? = null
     private var tls: BluetoothTls? = null
     private var pin = ""
     private var host = ""
     private var sentHost = ""
-    private var session: String? = null
-    private var lastPose = ""
     private var authenticated = false
     private var nonce = ""
     private var phoneApproved = false
@@ -86,7 +69,6 @@ private class BleClient(private val context: Context, private val address: Strin
     private var flightAt = 0L
     private var retryAt = 0L
     private var readAt = 0L
-    private var bindAt = 0L
     private var mtu = 23
     private var messageId = 0
     private val writes = ArrayDeque<ByteArray>()
@@ -95,39 +77,35 @@ private class BleClient(private val context: Context, private val address: Strin
         tlsContext = context; pin = identity; host = endpoint
     } }
     fun refreshRoute() { handler.post { sentHost = ""; readAt = 0 } }
-    fun session(value: String?) { handler.post {
-        session = value; bound = false; lastPose = ""; bindAt = 0
-    } }
-    fun isBound() = !closed && bound && mtu >= BleProtocol.POSE_BYTES+68
     fun confirm(id: String, accepted: Boolean) { handler.post {
-        val request = BluetoothPose.verification
+        val request = BluetoothLink.verification
         if (closed || request?.id != id || request.approved) return@post
         phoneApproved = accepted
-        BluetoothPose.verification = if (accepted) request.copy(approved = true) else null
+        BluetoothLink.verification = if (accepted) request.copy(approved = true) else null
         send(JSONObject().put("op", "confirm").put("accepted", accepted))
         if (accepted) {
-            BluetoothPose.status = "Waiting for headset verification"
+            BluetoothLink.status = "Waiting for headset verification"
             finishEnrollment()
         } else {
             blocked = true
-            BluetoothPose.status = "Verification declined"
+            BluetoothLink.status = "Verification declined"
         }
     } }
 
     private fun begin(operation: String) { flight = operation; flightAt = SystemClock.elapsedRealtime() }
     private fun release() {
         runCatching { gatt?.disconnect() }; runCatching { gatt?.close() }
-        gatt = null; control = null; pose = null; tls = null; flight = null
-        writes.clear(); mtu = 23; bound = false; authenticated = false
-        sentHost = ""; lastPose = ""; nonce = ""
+        gatt = null; control = null; tls = null; flight = null
+        writes.clear(); mtu = 23; authenticated = false
+        sentHost = ""; nonce = ""
         phoneApproved = false; frameApproved = false; credentialSent = false
-        if (!closed) BluetoothPose.verification = null
+        if (!closed) BluetoothLink.verification = null
     }
     private fun fail(message: String, stop: Boolean = false) {
         if (closed) return
-        BluetoothPose.lastFailure = message
+        BluetoothLink.lastFailure = message
         release(); blocked = blocked || stop; retryAt = SystemClock.elapsedRealtime()+1500
-        BluetoothPose.status = if (blocked) message else "Bluetooth reconnecting"
+        BluetoothLink.status = if (blocked) message else "Bluetooth reconnecting"
         bondLost()
     }
     private fun send(message: JSONObject) {
@@ -146,9 +124,9 @@ private class BleClient(private val context: Context, private val address: Strin
     }
     private fun ready() {
         authenticated = true
-        BluetoothPose.verification = null
-        BluetoothPose.lastFailure = ""
-        BluetoothPose.status = "Bluetooth secure — Wi-Fi connecting"
+        BluetoothLink.verification = null
+        BluetoothLink.lastFailure = ""
+        BluetoothLink.status = "Bluetooth secure — Wi-Fi connecting"
         send(JSONObject().put("op", "ready").put("host", host))
         sentHost = host
     }
@@ -167,13 +145,13 @@ private class BleClient(private val context: Context, private val address: Strin
                     } else send(JSONObject().put("op", "pair_required"))
                 } else {
                     require(value.getString("mode") == "pair")
-                    authenticated = false; bound = false
+                    authenticated = false
                     store.cancelBluetoothEnrollment()
                     nonce = value.getString("nonce")
                     val phoneNonce = BleProtocol.hex(ByteArray(32).also { SecureRandom().nextBytes(it) })
-                    BluetoothPose.verification = BluetoothPose.Verification(nonce, BluetoothTls.code(pin, nonce, phoneNonce))
+                    BluetoothLink.verification = BluetoothLink.Verification(nonce, BluetoothTls.code(pin, nonce, phoneNonce))
                     phoneApproved = false; frameApproved = false; credentialSent = false
-                    BluetoothPose.status = "Compare the hash on both devices"
+                    BluetoothLink.status = "Compare the code on both devices"
                     send(JSONObject().put("op", "verification").put("nonce", phoneNonce))
                 }
             }
@@ -185,10 +163,6 @@ private class BleClient(private val context: Context, private val address: Strin
                 check(!authenticated && phoneApproved && frameApproved && credentialSent)
                 store.bluetoothEnrollmentAccepted()
                 ready()
-            }
-            "bound" -> {
-                if (value.getString("session") == session) bound = value.getBoolean("accepted")
-                if (bound) BluetoothPose.status = if (isBound()) "Tracking over encrypted Bluetooth" else "Bluetooth secure — motion uses Wi-Fi"
             }
             else -> error("Unexpected Bluetooth message")
         }
@@ -227,8 +201,7 @@ private class BleClient(private val context: Context, private val address: Strin
             if (flight != "services") return@current
             val service = value.getService(BleProtocol.SERVICE)
             control = service?.getCharacteristic(BleProtocol.CONTROL)
-            pose = service?.getCharacteristic(BleProtocol.POSE)
-            if (status != 0 || control == null || pose == null) fail("FramePhone Bluetooth service unavailable")
+            if (status != 0 || control == null) fail("FramePhone Bluetooth service unavailable")
             else {
                 value.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
                 begin("mtu"); if (!value.requestMtu(517)) flight = null
@@ -252,13 +225,13 @@ private class BleClient(private val context: Context, private val address: Strin
         override fun onCharacteristicRead(value: BluetoothGatt, characteristic: BluetoothGattCharacteristic, bytes: ByteArray, status: Int) =
             read(value, characteristic, bytes, status)
         override fun onCharacteristicWrite(value: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) { current(value, "Bluetooth write") {
-            if (flight !in listOf("write", "pose")) return@current
+            if (flight != "write") return@current
             flight = null
             if (status != 0) fail("Bluetooth write failed ($status)")
         } }
     }
-    private fun write(characteristic: BluetoothGattCharacteristic, bytes: ByteArray, response: Boolean): Boolean {
-        val type = if (response) BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+    private fun write(characteristic: BluetoothGattCharacteristic, bytes: ByteArray): Boolean {
+        val type = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         return if (Build.VERSION.SDK_INT >= 33) gatt!!.writeCharacteristic(characteristic, bytes, type) == BluetoothStatusCodes.SUCCESS
         else { characteristic.writeType = type; characteristic.value = bytes; gatt!!.writeCharacteristic(characteristic) }
     }
@@ -278,10 +251,10 @@ private class BleClient(private val context: Context, private val address: Strin
                         if (device.bondState == BluetoothDevice.BOND_BONDED) {
                             begin("connect")
                             gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
-                            BluetoothPose.status = "Bluetooth connecting"
+                            BluetoothLink.status = "Bluetooth connecting"
                         } else {
                             begin("bond")
-                            BluetoothPose.status = "Pairing over Bluetooth"
+                            BluetoothLink.status = "Pairing over Bluetooth"
                             if (device.bondState == BluetoothDevice.BOND_NONE) {
                                 store.resetApplicationTrust()
                                 if (!device.createBond()) fail("Could not start Bluetooth pairing", stop = true)
@@ -295,36 +268,19 @@ private class BleClient(private val context: Context, private val address: Strin
                     if (writes.isNotEmpty()) {
                         operation = "Bluetooth write"
                         begin("write")
-                        if (!write(control!!, writes.removeFirst(), true)) fail("Bluetooth write busy")
+                        if (!write(control!!, writes.removeFirst())) fail("Bluetooth write busy")
                     } else if (!blocked && authenticated && sentHost != host) {
                         operation = "secure route update"
                         send(JSONObject().put("op", "route").put("host", host)); sentHost = host
-                    } else if (!blocked && authenticated && session != null && !bound && now >= bindAt) {
-                        operation = "secure session binding"
-                        bindAt = now+500
-                        send(JSONObject().put("op", "bind").put("session", session))
                     } else if (!blocked && now >= readAt) {
                         operation = "Bluetooth read"
                         readAt = now+if (authenticated) 500 else 100
                         begin("read")
                         if (gatt?.readCharacteristic(control) != true) fail("Bluetooth read busy")
-                    } else if (!blocked && isBound() && pose != null) {
-                        operation = "pose encoding"
-                        val value = session?.let(latest)
-                        val encoded = value?.toString()
-                        if (value != null && encoded != lastPose && value.getString("session") == session) {
-                            tls!!.send(byteArrayOf(1)+BleProtocol.pose(value, BluetoothPose.samples(), mtu-68))
-                            val bytes = tls!!.take()
-                            if (bytes.size <= minOf(mtu-3, BleProtocol.MAX_ATTRIBUTE_BYTES)) {
-                                begin("pose")
-                                if (!write(pose!!, bytes, false)) fail("Bluetooth pose busy")
-                            } else writes.addAll(BleProtocol.fragments(bytes, mtu, ++messageId))
-                            lastPose = encoded!!
-                        }
                     }
                 }
             }.onFailure { fail("Secure Bluetooth failed during $operation (${it.javaClass.simpleName})") }
-            handler.postDelayed(this, if (isBound() || writes.isNotEmpty()) 4 else 50)
+            handler.postDelayed(this, if (writes.isNotEmpty()) 4 else 50)
         }
     }
     init {

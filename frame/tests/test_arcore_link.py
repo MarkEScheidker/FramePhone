@@ -23,7 +23,7 @@ class ArcoreLinkTests(unittest.TestCase):
 
     def test_wearer_presence_is_negotiated_and_expires(self):
         state = self.telemetry()
-        link = PhoneLink(None, None, None)
+        link = PhoneLink(None, None)
         link.telemetry = state
         link.profile = dict(profile(), headset_presence_v1=True)
         link.headset_presence(True, 1_000_000_000)
@@ -131,7 +131,7 @@ class ArcoreLinkTests(unittest.TestCase):
         self.assertNotIn("credential", json.dumps(evidence_message(sample)))
 
     def test_alignment_commands_are_bounded_and_session_bound(self):
-        link = PhoneLink(None, None, None)
+        link = PhoneLink(None, None)
         self.assertFalse(link.alignment_command("alignment_accepted", "a", "b"))
         link.telemetry = self.telemetry()
         for _ in range(8):

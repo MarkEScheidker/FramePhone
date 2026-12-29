@@ -1,6 +1,6 @@
 # Camera module licenses and provenance
 
-FramePhone's C++ frame types, recording reader, ring reader, example and build
+FramePhone's C++ frame types, recording reader, ring reader and build
 files use the [MIT license](LICENSE).
 
 The Linux broker in broker/ derives from Frametop/frametop commit

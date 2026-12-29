@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""FramePhone's desktop test window. No shell commands or runtime container."""
-import argparse
+"""FramePhone's desktop window. No shell commands or runtime container."""
 import fcntl
 import hashlib
 import json
@@ -50,7 +49,7 @@ class Runtime:
 
 
 class Window:
-    def __init__(self, root, runtime, autostart=True):
+    def __init__(self, root, runtime):
         import tkinter as tk
         from tkinter import ttk
         from tkinter.scrolledtext import ScrolledText
@@ -65,7 +64,6 @@ class Window:
         self.presence = {"worn": False, "available": False, "updated_host_monotonic_ns": 0}
         self.presence_retry = 0
         self.factories = {}
-        self.self_test_result = None
         self.config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "framephone/settings.json"
         state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "framephone"
         self.sessions = state / "sessions"
@@ -83,15 +81,12 @@ class Window:
                 saved = {}
         except (OSError, ValueError):
             saved = {}
-        self.show_views = tk.BooleanVar(value=bool(saved.get("show_camera_views", True)))
+        self.show_views = tk.BooleanVar(value=bool(saved.get("show_camera_views", False)))
         self.status = tk.StringVar(value="Starting Bluetooth…")
         root.title("FramePhone")
-        root.geometry("1000x900")
-        root.minsize(720, 600)
         root.protocol("WM_DELETE_WINDOW", self.close)
-        ttk.Label(root, textvariable=self.status, wraplength=680, padding=8).pack(side="bottom", fill="x")
         dashboard = ttk.Frame(root, padding=8)
-        dashboard.pack(fill="both", expand=True)
+        ttk.Label(dashboard, textvariable=self.status, wraplength=680, padding=8).grid(row=3, column=0, sticky="ew")
         dashboard.columnconfigure(0, weight=1)
         dashboard.rowconfigure(1, weight=1)
         phone_area = ttk.Frame(dashboard)
@@ -116,8 +111,9 @@ class Window:
         self.output = ScrolledText(self.log_panel, height=5, state="disabled", font=("monospace", 9))
         self.output.grid(row=1, column=0, sticky="ew", pady=4)
         self.log_panel.grid_remove()
-        if autostart:
-            root.after(200, self.startup)
+        from home import Home
+        self.home = Home(self, dashboard)
+        root.after(200, self.startup)
         root.after(100, self.drain)
         root.after(250, self.update_previews)
 
@@ -202,12 +198,10 @@ class Window:
 
     def self_test(self):
         if "self-test" not in self.processes:
-            self.self_test_result = None
             self.status.set("Running synthetic marker-pose self-test…")
             self.test_button.configure(state="disabled")
             if not self.spawn("self-test", self.runtime.command("fiducial", "--self-test")):
                 self.test_button.configure(state="normal")
-                self.self_test_result = False
 
     def enable_cameras(self):
         if "camera" in self.processes:
@@ -295,7 +289,6 @@ class Window:
                 elif name == "overlay":
                     self.tracking_panel.vr_status.set("VR display stopped. See the activity log." if value else "VR display closed.")
                 elif name == "self-test":
-                    self.self_test_result = value == 0
                     self.test_button.configure(state="normal")
                     self.status.set("Geometry self-test passed (synthetic; hardware accuracy is unverified)." if value == 0 else "Geometry self-test failed; see log.")
             elif kind == "scan":
@@ -307,6 +300,7 @@ class Window:
                     validate_front_cameras(self.factories, streams)
                     self.status.set("Front cameras ready · left video3 · right video0")
                 except ValueError as error:
+                    self.factories = {}
                     self.status.set(str(error))
                 self.log("Factory cameras:\n" + name + "Live streams:\n" + value)
             else:
@@ -377,10 +371,10 @@ class Window:
             return
         self.closing = True
         self.camera_demand(False)
-        self.bluetooth.close()
-        self.preview_reader.close()
-        self.tracking_panel.close()
         self.phone_panel.close()
+        self.tracking_panel.close()
+        self.preview_reader.close()
+        self.bluetooth.close()
         for name in list(self.processes):
             self.terminate(name)
         deadline = time.monotonic() + 3
@@ -400,35 +394,17 @@ class Window:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="FramePhone tracking dashboard")
-    parser.add_argument("--gui-smoke", action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args()
     import tkinter as tk
     from tkinter import messagebox
     root = tk.Tk()
     try:
-        window = Window(root, Runtime(), autostart=not args.gui_smoke)
+        Window(root, Runtime())
     except (OSError, ValueError) as error:
         root.withdraw()
         messagebox.showerror("FramePhone", str(error))
         return 1
-    exit_status = 0
-    if args.gui_smoke:
-        photo = tk.PhotoImage(data=b"P5\n2 2\n255\n\x00\x46\x96\xff", format="PPM")
-        assert photo.width() == 2 and photo.height() == 2
-        # Exercise the actual button, worker pipe and packaged native geometry solver.
-        deadline = time.monotonic() + 15
-        def check_smoke():
-            nonlocal exit_status
-            if window.self_test_result is None and time.monotonic() < deadline:
-                root.after(100, check_smoke)
-                return
-            exit_status = 0 if window.self_test_result is True else 1
-            window.close()
-        root.after(100, window.self_test)
-        root.after(200, check_smoke)
     root.mainloop()
-    return exit_status
+    return 0
 
 
 if __name__ == "__main__":

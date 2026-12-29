@@ -10,14 +10,8 @@ object Protocol {
     const val PORT = 47643
     const val VERSION = 1
     const val MAX_MESSAGE = 65536
-    const val DISCOVERY = "FRAMEPHONE_DISCOVER_V1"
     fun hash(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes)
         .joinToString("") { "%02x".format(it.toInt() and 255) }
-    fun fingerprint(hash: String): String = hash.take(16).uppercase().chunked(4).joinToString(" ")
-    fun pairingFingerprint(pin: String, clientNonce: String, phoneNonce: String): String {
-        require(listOf(pin, clientNonce, phoneNonce).all { it.matches(Regex("[0-9a-f]{64}")) })
-        return fingerprint(hash((pin + clientNonce + phoneNonce).toByteArray(Charsets.US_ASCII)))
-    }
     fun read(input: DataInputStream): JSONObject {
         val size = input.readInt()
         require(size in 1..MAX_MESSAGE) { "Invalid message size" }

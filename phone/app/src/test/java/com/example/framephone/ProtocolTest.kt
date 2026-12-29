@@ -37,11 +37,4 @@ class ProtocolTest {
         DataOutputStream(bytes).apply { writeInt(text.length); writeBytes(text) }
         assertThrows(IllegalArgumentException::class.java) { Protocol.read(DataInputStream(ByteArrayInputStream(bytes.toByteArray()))) }
     }
-    @Test fun certificateFingerprintHasKnownCrossLanguageEncoding() {
-        assertEquals("BA78 16BF 8F01 CFEA", Protocol.fingerprint(Protocol.hash("abc".toByteArray())))
-        assertEquals("B20D D8BD D812 E185", Protocol.pairingFingerprint("a".repeat(64), "b".repeat(64), "c".repeat(64)))
-        assertNotEquals(Protocol.pairingFingerprint("a".repeat(64), "b".repeat(64), "c".repeat(64)),
-            Protocol.pairingFingerprint("a".repeat(64), "d".repeat(64), "c".repeat(64)))
-        assertThrows(IllegalArgumentException::class.java) { Protocol.pairingFingerprint("a", "b", "c") }
-    }
 }

@@ -1,6 +1,4 @@
-"""Authenticated video receiver; decoding and RAM-only publication never touch pose locks."""
-import hashlib
-import hmac
+"""Decode the pinned scrcpy H.264 stream into private shared memory."""
 import json
 import mmap
 import os
@@ -8,7 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 import platform
 import socket
-import ssl
+import select
 import struct
 import subprocess
 import tempfile
@@ -16,7 +14,6 @@ import threading
 import time
 import fcntl
 
-PORT = 47644
 MAX_PACKET = 2 * 1024 * 1024
 MAX_PIXELS = 2_000_000
 HEADER = 64
@@ -38,31 +35,17 @@ def exact(source, count):
 
 
 def read_packet(source):
-    length, flags, pts = struct.unpack('!IIQ', exact(source, 16))
-    if (length > MAX_PACKET or flags not in (0, 1, 2, 4) or
-            (length == 0) != (flags == 4) or pts > 0x7fffffffffffffff or
-            (flags == 4 and pts not in (0, 1))):
-        raise ValueError('Invalid encrypted video packet')
-    return flags, pts, exact(source, length)
+    stamp, length = struct.unpack('!QI', exact(source, 12))
+    if not 0 < length <= MAX_PACKET:
+        raise ValueError('Invalid video packet length')
+    return bool(stamp >> 63), exact(source, length)
 
 
-def descriptor(value):
-    if (not isinstance(value, dict) or type(value.get('version')) is not int or value.get('version') != 1 or
-            type(value.get('port')) is not int or value.get('port') != PORT or
-            not isinstance(value.get('token'), str) or len(value['token']) != 64 or
-            any(c not in '0123456789abcdef' for c in value['token'])):
-        raise ValueError('Invalid screen video capability')
-    return dict(value)
-
-
-def video_format(value, session):
-    if value.get('type') != 'video_ready' or value.get('version') != 1 or value.get('codec') != 'h264' or value.get('session') != session:
-        raise ValueError('Unsupported video stream')
-    w, h, rotation = value.get('width'), value.get('height'), value.get('rotation')
-    if (type(w) is not int or type(h) is not int or not 16 <= w <= 4096 or
-            not 16 <= h <= 4096 or w*h > MAX_PIXELS or type(rotation) is not int or rotation not in range(4)):
-        raise ValueError('Invalid video dimensions')
-    return w, h, rotation
+def dimensions(sock):
+    codec, w, h = struct.unpack('!4sII', exact(sock, 12))
+    if codec != b'h264' or min(w, h) < 16 or max(w, h) > 1280:
+        raise ValueError('Unsupported screen format')
+    return w, h
 
 
 class ScreenFrames:
@@ -153,40 +136,38 @@ def decoder_base():
 
 
 class ScreenVideo:
-    def __init__(self, host, pin, session, capability, metadata):
-        self.host, self.pin, self.session = host, pin, session
-        self.capability = descriptor(capability)
+    def __init__(self, mirror, allowed, metadata):
+        self.mirror = mirror
+        self.allowed = lambda: not self.stopped.is_set() and not mirror.stopped.is_set() and allowed()
         self.frames = ScreenFrames(metadata)
         self.stopped = threading.Event()
         self.sock = self.process = None
         self.status = 'Waiting for screen capture'
         self.hardware_failed = False
         self.decoded = 0
+        self.streaming = False
         self.decoder_error = ''
         self.thread = threading.Thread(target=self._run, name='screen-video', daemon=True)
         self.thread.start()
 
-    def _decode(self, sock, profile):
+    def _decode(self, sock, size):
         self.decoder_error = ''
-        width, height, rotation = video_format(profile, self.session)
+        width, height = size
         command, env, hardware = decoder_base()
         hardware = hardware and not self.hardware_failed
         command += ['-hide_banner', '-loglevel', 'error', '-nostdin', '-filter_threads', '1', '-probesize', '32',
                     '-analyzeduration', '0', '-fpsprobesize', '0', '-flags', 'low_delay',
                     '-thread_type', 'slice', '-threads', '2', '-max_pixels', str(MAX_PIXELS)]
-        if hardware:
-            command += ['-c:v', 'h264_v4l2m2m']
+        # Name the software decoder explicitly: host builds can prefer a hardware
+        # decoder even after our hardware attempt has failed.
+        command += ['-c:v', 'h264_v4l2m2m' if hardware else 'h264']
         command += ['-f', 'h264', '-i', 'pipe:0', '-an', '-sn', '-dn']
-        filters = {1: 'transpose=clock', 2: 'hflip,vflip', 3: 'transpose=cclock'}
-        transform = f'scale={width}:{height}:flags=fast_bilinear'
-        if rotation:
-            transform += ',' + filters[rotation]
-        command += ['-vf', transform]
+        command += ['-vf', f'scale={width}:{height}:flags=fast_bilinear']
         # Rawvideo's frame-threaded encoder can itself queue several frames.
         # Flush each image, including a small/static image below the IO buffer size.
         command += ['-vsync', '0', '-pix_fmt', 'rgba', '-threads', '1',
                     '-flush_packets', '1', '-f', 'rawvideo', 'pipe:1']
-        out_w, out_h = (height, width) if rotation % 2 else (width, height)
+        out_w, out_h = width, height
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, env=env, bufsize=0)
         self.process = process
@@ -198,6 +179,8 @@ class ScreenVideo:
         errors = []
         count = [0]
         stalled = threading.Event()
+        decoder_failed = threading.Event()
+        publication = threading.Lock()
 
         def output():
             try:
@@ -210,7 +193,10 @@ class ScreenVideo:
                         if not chunk:
                             return
                         data.extend(chunk)
-                    self.frames.publish(data, out_w, out_h)
+                    with publication:
+                        if self.allowed() and not ended.is_set():
+                            self.frames.publish(data, out_w, out_h)
+                            self.streaming = True
                     progress[0] = time.monotonic()
                     count[0] += 1
                     self.decoded += 1
@@ -218,7 +204,9 @@ class ScreenVideo:
                         fps = (count[0] - report_count) / (progress[0] - report_at)
                         report_at, report_count = progress[0], count[0]
                     rate = f' · {fps:.1f} FPS' if fps is not None else ''
-                    self.status = f'Screen streaming · {out_w}×{out_h} · {"hardware" if hardware else "software"} decode{rate}'
+                    with publication:
+                        if self.allowed() and not ended.is_set():
+                            self.status = f'Screen streaming · {out_w}×{out_h} · {"hardware" if hardware else "software"} decode{rate}'
             except (OSError, ValueError):
                 pass
             finally:
@@ -228,13 +216,24 @@ class ScreenVideo:
 
         def error_output():
             for line in process.stderr:
-                errors.append(line.decode(errors='replace').strip()[:160])
+                message = line.decode(errors='replace').strip()
+                errors.append(message[:160])
+                # FFmpeg can log a rejected packet and keep running. Do not
+                # mistake a previously decoded frame for a healthy decoder.
+                if hardware and 'failed to send packet to decoder' in message.lower():
+                    decoder_failed.set()
                 if len(errors) > 8:
                     errors.pop(0)
 
         def watchdog():
             while not ended.wait(.25) and not self.stopped.is_set():
-                if ((input_at[0] > progress[0] and time.monotonic()-progress[0] > 3) or
+                if not self.allowed():
+                    self.frames.clear()
+                    process.kill()
+                    try: sock.shutdown(socket.SHUT_RDWR)
+                    except OSError: pass
+                    return
+                if (decoder_failed.is_set() or (input_at[0] > progress[0] and time.monotonic()-progress[0] > 3) or
                         (not count[0] and time.monotonic()-began > 6)):
                     stalled.set()
                     process.kill()
@@ -246,18 +245,19 @@ class ScreenVideo:
         try:
             configured = False
             while not self.stopped.is_set() and not ended.is_set():
-                flags, pts, packet = read_packet(sock)
-                if flags == 4:
-                    if pts == 1 and count[0] and input_at[0] <= progress[0]:
+                if not select.select([sock], [], [], .25)[0]:
+                    if self.allowed() and input_at[0] <= progress[0]:
                         self.frames.keep_alive()
                     continue
-                if flags == 1:
+                config, packet = read_packet(sock)
+                if config:
                     configured = True
                 elif not configured:
-                    raise ValueError('Video frame before codec configuration')
-                if flags != 1:
+                    raise ValueError('Missing H.264 configuration')
+                else:
                     input_at[0] = time.monotonic()
-                    packet += ACCESS_UNIT_END
+                    if not hardware:
+                        packet += ACCESS_UNIT_END
                 view = memoryview(packet)
                 while view and not self.stopped.is_set():
                     written = process.stdin.write(view)
@@ -273,45 +273,37 @@ class ScreenVideo:
             for pipe in (process.stdin, process.stdout, process.stderr): pipe.close()
             self.process = None
             self.frames.clear()
-            if hardware and (not count[0] or crashed or stalled.is_set()):
+            if hardware and (not count[0] or crashed or stalled.is_set() or decoder_failed.is_set()):
                 self.hardware_failed = True
             if errors and not self.stopped.is_set():
                 self.decoder_error = errors[-1]
                 self.status = 'Video decoder: ' + self.decoder_error
 
     def _run(self):
-        from phone_link import read_message, write_message
+        delay = 1
         try:
             while not self.stopped.is_set():
+                if not self.allowed() or not self.mirror.enabled or self.mirror.busy:
+                    self.status = 'Waiting for screen sharing'
+                    self.stopped.wait(.2)
+                    continue
+                before = self.decoded
+                self.status = 'Connecting to the screen…'
                 try:
-                    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                    context.minimum_version = ssl.TLSVersion.TLSv1_3
-                    context.check_hostname = False
-                    context.verify_mode = ssl.CERT_NONE
-                    with socket.create_connection((self.host, PORT), timeout=4) as raw:
-                        self.sock = raw
-                        raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
-                        with context.wrap_socket(raw) as sock:
-                            self.sock = sock
-                            if not hmac.compare_digest(hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest(), self.pin):
-                                self.status = 'Screen stopped: phone certificate changed'
-                                return  # No session token is sent to an unverified peer.
-                            sock.settimeout(3)
-                            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                            write_message(sock, {'type': 'screen_video', 'version': 1,
-                                                 'session': self.session, 'token': self.capability['token']})
-                            profile = read_message(sock)
-                            if profile.get('type') == 'video_wait':
-                                self.status = 'Approve screen sharing on phone' if profile.get('reason') == 'Approve screen sharing on phone' else 'Screen waiting for tracking'
-                            else:
-                                self._decode(sock, profile)
-                except (OSError, ValueError, KeyError, TypeError, struct.error) as error:
-                    if not self.stopped.is_set():
-                        self.status = ('Video decoder: ' + self.decoder_error) if self.decoder_error else 'Video reconnecting: ' + (str(error)[:120] if isinstance(error, OSError) else 'invalid video stream')
+                    with self.mirror.stream(self.stopped, self.allowed) as sock:
+                        self.sock = sock
+                        self._decode(sock, dimensions(sock))
+                    self.status = 'Screen disconnected. Retrying…'
+                except InterruptedError:
+                    continue
+                except (OSError, ValueError, ImportError, subprocess.SubprocessError) as error:
+                    self.status = str(error) if isinstance(error, (ConnectionError, ValueError)) else 'Check Wireless debugging. Retrying…'
                 finally:
+                    self.streaming = False
                     self.sock = None
                     self.frames.clear()
-                self.stopped.wait(1)
+                delay = 1 if self.decoded > before else min(6, delay*2)
+                self.stopped.wait(delay)
         finally:
             self.frames.close()
 
@@ -325,4 +317,4 @@ class ScreenVideo:
         if process:
             try: process.kill()
             except OSError: pass
-        self.thread.join(timeout=5)
+        # The worker owns its resources. Never join a network operation on Tk's thread.

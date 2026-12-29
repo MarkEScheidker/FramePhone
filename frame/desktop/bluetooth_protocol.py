@@ -1,48 +1,9 @@
 """BLE wire and trust boundary; no D-Bus, GUI or radio dependencies."""
-import math
 import struct
 import time
-import uuid
 
 SERVICE = 'f7a10001-81a6-4c44-9c79-99ac54174901'
 CONTROL = 'f7a10002-81a6-4c44-9c79-99ac54174901'
-POSE = 'f7a10003-81a6-4c44-9c79-99ac54174901'
-HEADER = struct.Struct('<4sBBBB16s16s16sQQQQ7f')
-GYRO = struct.Struct('<Q3f')
-STATES = ('tracking', 'paused', 'error', 'stopped')
-REASONS = ('', 'headset_not_worn', 'user_dismissed', 'screen_locked', 'camera_in_use')
-
-
-def decode_pose(data):
-    if not HEADER.size <= len(data) <= 512:
-        raise ValueError('Invalid BLE pose size')
-    magic, version, flags, code, count, session, generation, acquisition, seq, stamp, frame, capture, *values = HEADER.unpack_from(data)
-    state, reason = code & 15, code >> 4
-    if (magic != b'FPBT' or version != 1 or flags & ~3 or state >= len(STATES) or reason >= len(REASONS) or count > 19 or
-            len(data) != HEADER.size+count*GYRO.size or not 0 < seq < 2**63 or not 0 < stamp < 2**63 or frame >= 2**63):
-        raise ValueError('Invalid BLE pose header')
-    message = dict(type='arcore_pose', session=str(uuid.UUID(bytes=session)),
-                   generation=str(uuid.UUID(bytes=generation)), acquisition=str(uuid.UUID(bytes=acquisition)),
-                   seq=seq, t_ns=stamp, frame_timestamp_ns=frame, state=STATES[state],
-                   marker_required=bool(flags & 1), reason=REASONS[reason], transform='T_AD', time_source='update_elapsed_realtime_ns')
-    if state == 0:
-        if any(not math.isfinite(x) for x in values) or abs(sum(x*x for x in values[3:])-1) > .002:
-            raise ValueError('Invalid BLE pose transform')
-        message.update(translation_m=values[:3], quaternion_xyzw=values[3:])
-        if flags & 2:
-            if not 0 <= stamp-capture <= 200_000_000:
-                raise ValueError('Invalid BLE capture clock')
-            message.update(capture_t_ns=capture, capture_time_source='camera2_realtime_center_exposure')
-    gyro = []
-    previous = -1
-    for i in range(count):
-        timestamp, *w = GYRO.unpack_from(data, HEADER.size+i*GYRO.size)
-        if (not previous < timestamp < 2**63 or not -200_000_000 <= timestamp-stamp <= 250_000_000 or
-                any(not math.isfinite(x) for x in w) or math.hypot(*w) > 35):
-            raise ValueError('Invalid BLE gyro samples')
-        gyro.append(dict(t_ns=timestamp, w_rad_s=w))
-        previous = timestamp
-    return message, gyro
 
 
 class ControlFragments:

@@ -5,8 +5,8 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 arch=arm64
 usage() {
     echo "Usage: bash frame/build.sh [--arch arm64|amd64|native]"
-    echo "Default: ARM64 headset package. Requires Linux, Python 3 and Podman or Docker."
-    echo "On x86_64, ARM64 builds also require QEMU/binfmt (see frame/docs/BUILD.md)."
+    echo "Default: ARM64 headset package. Requires Linux and Podman or Docker."
+    echo "On x86_64, ARM64 builds also require QEMU/binfmt (see README.md)."
 }
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -15,7 +15,7 @@ while [ "$#" -gt 0 ]; do
         *) usage >&2; exit 2 ;;
     esac
 done
-[ "$(uname -s)" = Linux ] || { echo "Build from Linux (including WSL2)." >&2; exit 1; }
+[ "$(uname -s)" = Linux ] || { echo "Build from Linux." >&2; exit 1; }
 case "$(uname -m)" in
     aarch64|arm64) host_arch=arm64 ;;
     x86_64|amd64) host_arch=amd64 ;;
@@ -28,11 +28,17 @@ if [ "$arch" = native ]; then
     esac
 fi
 case "$arch" in arm64|amd64) ;; *) usage >&2; exit 2 ;; esac
-for tool in python3 tar sha256sum tee tail; do
+for tool in sha256sum tee tail; do
     command -v "$tool" >/dev/null || { echo "Missing $tool." >&2; exit 1; }
 done
-source "$root/frame/pack/engine.sh"
-choose_engine
+engine=${FRAMEPHONE_CONTAINER_ENGINE:-}
+if [ -z "$engine" ]; then
+    if command -v podman >/dev/null; then engine=podman; else engine=docker; fi
+fi
+case "$engine" in
+    podman|docker) command -v "$engine" >/dev/null || { echo "Install Podman or Docker." >&2; exit 1; } ;;
+    *) echo "Choose podman or docker." >&2; exit 1 ;;
+esac
 engine_command=("$engine")
 engine_build_options=()
 if [ "$engine" = podman ]; then
@@ -53,10 +59,6 @@ cleanup() {
     rm -rf "$work"
 }
 trap cleanup EXIT
-context="$work/context"
-mkdir "$context"
-python3 "$root/scripts/package-source.py" --output "$work/source.tar.gz"
-tar -xzf "$work/source.tar.gz" -C "$context"
 image="localhost/framephone:$arch"
 echo "Building linux/$arch with $engine; tests run inside the build image."
 echo "Build host: linux/$host_arch; target: linux/$arch."
@@ -69,7 +71,7 @@ build_status=0
 "${engine_command[@]}" build "${engine_build_options[@]}" \
     --platform "linux/$arch" --build-arg "BUILD_JOBS=$jobs" \
     --build-arg "TARGET_ARCH=$arch" \
-    --tag "$image" --file "$context/frame/pack/Containerfile" "$context" \
+    --tag "$image" --file "$root/frame/pack/Containerfile" "$root" \
     2>&1 | tee "$build_log" || build_status=$?
 if [ "$build_status" -ne 0 ]; then
     echo "Container build failed (exit $build_status); last engine output:" >&2
@@ -78,7 +80,7 @@ if [ "$build_status" -ne 0 ]; then
     if [ "$host_arch" != unknown ] && [ "$host_arch" != "$arch" ]; then
         echo "Host linux/$host_arch differs from target linux/$arch; this build needs QEMU/binfmt." >&2
     fi
-    echo "See frame/docs/BUILD.md. No package was produced by this attempt." >&2
+    echo "See README.md. No package was produced by this attempt." >&2
     exit 1
 fi
 actual=$("${engine_command[@]}" image inspect --format '{{.Architecture}}' "$image")
